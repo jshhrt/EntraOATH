@@ -69,15 +69,8 @@ function Import-OATHToken {
     )
     
     begin {
-        # Initialize the skip processing flag at the start of each function call
-        $script:skipProcessing = $false
-        
-        # Ensure we're connected to Graph
-        if (-not (Test-MgConnection)) {
-            $script:skipProcessing = $true
-            # Return here only exits the begin block, not the function
-            return
-        }
+        $skipProcessing = -not (Test-MgConnection)
+        if ($skipProcessing) { return }
         
         # Function to determine format from file extension
         function Get-FormatFromExtension {
@@ -105,9 +98,7 @@ function Import-OATHToken {
             
             foreach ($item in $InputData) {
                 # Basic token properties
-                $token = @{
-                    '@contentId' = "$counter"
-                }
+                $token = @{}
                 
                 # Try to detect if this is using export format
                 $isExportFormat = $false
@@ -184,6 +175,12 @@ function Import-OATHToken {
                     $token['secretFormat'] = if ($item.secretFormat) { $item.secretFormat } else { $item.SecretFormat }
                 }
                 
+                # Activate after assigning (needs the secret, which Graph never returns)
+                $activateValue = Get-OATHItemValue $item 'activate'
+                if ($activateValue -and "$activateValue" -notin 'false', '0', 'no') {
+                    $token['activate'] = $true
+                }
+
                 # User assignment
                 if ($ProcessUserAssignments) {
                     $userId = $null
@@ -317,303 +314,203 @@ function Import-OATHToken {
                 return $false
             }
         }
+
+        function Import-TokenInventory {
+            # Adds tokens, then assigns or assigns-and-activates the ones that ask for it
+            param(
+                [Parameter(Mandatory = $true)][object[]]$Tokens,
+                [bool]$AssignToUsers = $true
+            )
+
+            # Tokens that will be activated are created unassigned and then assigned and activated in one call.
+            # Tokens that are only assigned are assigned as part of creation.
+            $addRequests = foreach ($token in $Tokens) {
+                $request = @{}
+                foreach ($key in $token.Keys) {
+                    if ($key -ne 'activate') { $request[$key] = $token[$key] }
+                }
+                if ($token.activate -and $token.assignTo) {
+                    $request.Remove('assignTo')
+                }
+                $request
+            }
+
+            Write-Host "Adding $($Tokens.Count) tokens to inventory..." -ForegroundColor Cyan
+            $added = @(Add-OATHToken -Tokens @($addRequests))
+            if ($added.Count -eq 0) {
+                Write-Warning "Failed to add any tokens."
+                return
+            }
+
+            if ($AssignToUsers) {
+                $eligible = 0
+                $assigned = 0
+                $activated = 0
+                foreach ($token in $Tokens) {
+                    if (-not ($token.assignTo -and $token.assignTo.id)) { continue }
+                    $eligible++
+                    $userId = $token.assignTo.id
+                    $addedToken = $added | Where-Object { $_.serialNumber -ceq "$($token.serialNumber)".Trim() } | Select-Object -First 1
+                    if (-not $addedToken) { continue }
+
+                    if ($token.activate) {
+                        $secret = "$($token.secretKey)" -replace '\s', ''
+                        $format = Resolve-OATHSecretFormat -Secret $secret -Format "$($token.secretFormat)"
+                        $result = Set-OATHTokenActive -TokenId $addedToken.id -UserId $userId -Secret $secret -SecretFormat $format -ErrorAction SilentlyContinue
+                        if ($result.Success) {
+                            $assigned++
+                            $activated++
+                        }
+                        else {
+                            Write-Warning "Token $($token.serialNumber) was added but not assigned and activated: $($result.Reason)"
+                        }
+                        continue
+                    }
+
+                    if ($addedToken.assignedTo.id -eq $userId -or $addedToken.status -eq 'assigned') {
+                        $assigned++
+                    }
+                    elseif (Set-OATHTokenUser -TokenId $addedToken.id -UserId $userId -Force -ErrorAction SilentlyContinue) {
+                        $assigned++
+                    }
+                    else {
+                        Write-Warning "Token $($token.serialNumber) was added but could not be assigned to $userId."
+                    }
+                }
+
+                if ($eligible -gt 0) {
+                    Write-Host "Assigned $assigned of $eligible tokens to users$(if ($activated) { " ($activated activated)" })." -ForegroundColor Green
+                }
+            }
+
+            Write-Host "Successfully imported $($added.Count) of $($Tokens.Count) tokens." -ForegroundColor Green
+            return $added
+        }
+
+        function Import-TokenAssignments {
+            # Assigns existing tokens to users from an 'assignments' array; returns the number assigned
+            param([Parameter(Mandatory = $true)][object[]]$Assignments)
+
+            Write-Host "Processing $($Assignments.Count) token assignments..." -ForegroundColor Cyan
+            $done = 0
+            $failed = 0
+            foreach ($assignment in $Assignments) {
+                if (-not $assignment.userId -or -not $assignment.tokenId) {
+                    Write-Warning "Assignment missing userId or tokenId."
+                    $failed++
+                    continue
+                }
+                if (-not (Test-OATHTokenId -TokenId $assignment.tokenId)) {
+                    Write-Warning "Invalid token ID format in assignment: $($assignment.tokenId). Must be a valid GUID."
+                    $failed++
+                    continue
+                }
+                if (-not ($Force -or $PSCmdlet.ShouldProcess($assignment.tokenId, "Assign to user $($assignment.userId)"))) {
+                    continue
+                }
+                if (Set-OATHTokenUser -TokenId $assignment.tokenId -UserId $assignment.userId -Force -ErrorAction SilentlyContinue) {
+                    $done++
+                }
+                else {
+                    Write-Warning "Could not assign token $($assignment.tokenId) to $($assignment.userId)."
+                    $failed++
+                }
+            }
+
+            Write-Host "Assigned $done tokens to users ($failed failed)." -ForegroundColor Green
+            return $done
+        }
     }
     
+
     process {
-        # Skip all processing if the connection check failed
-        if ($script:skipProcessing) {
+        if ($skipProcessing) {
             return $false
         }
 
         try {
-            # Process input source
+            $tokens = $null
+            $assignments = $null
+            $inputData = $null
+
             if ($PSCmdlet.ParameterSetName -eq 'File') {
-                # Check if file exists
                 if (-not (Test-Path -Path $FilePath -PathType Leaf)) {
                     throw "File not found: $FilePath"
                 }
-                
-                # Determine format if not specified
                 if (-not $Format) {
                     $Format = Get-FormatFromExtension -Path $FilePath
                 }
-                
-                # Load the data
-                switch ($Format) {
-                    'JSON' {
-                        Write-Verbose "Loading JSON data from $FilePath..."
-                        $inputData = Get-Content -Path $FilePath -Raw | ConvertFrom-Json
-                        
-                        # Validate schema
-                        if (-not (Test-JsonSchema -JsonData $inputData -SchemaType $SchemaType)) {
-                            throw "Invalid JSON schema for type $SchemaType."
-                        }
-                        
-                        # Process tokens based on schema type and what's available in the file
-                        $processInventory = $true
-                        $processAssignments = $AssignToUsers
-                        
-                        # Determine what to process based on SchemaType
-                        if ($SchemaType -eq 'UserAssignments' -and $inputData.PSObject.Properties.Name -contains 'assignments') {
-                            # When SchemaType is UserAssignments and assignments array exists, prioritize it
-                            $processInventory = $false
-                            $processAssignments = $true
-                        }
-                        elseif ($SchemaType -eq 'Inventory') {
-                            # When SchemaType is Inventory, don't process assignments even if they exist
-                            $processAssignments = $false
-                        }
-                        
-                        $addedTokens = $null
-                        $processedAssignments = 0
-                        
-                        # Step 1: Process inventory array if needed
-                        if ($processInventory -and $inputData.PSObject.Properties.Name -contains 'inventory') {
-                            # Convert inventory to token objects
-                            $tokens = ConvertTo-TokenObjects -InputData $inputData.inventory -ProcessUserAssignments $AssignToUsers
-                            
-                            # Check if we have tokens to process
-                            if ($tokens.Count -eq 0) {
-                                Write-Warning "No valid tokens found in inventory array."
-                            }
-                            else {
-                                # Process the inventory
-                                Write-Host "Adding $($tokens.Count) tokens to inventory..." -ForegroundColor Cyan
-                                
-                                # Confirm before proceeding
-                                if (-not $Force -and -not $PSCmdlet.ShouldProcess("$($tokens.Count) tokens", "Import")) {
-                                    Write-Warning "Import canceled by user."
-                                    return $false
-                                }
-                                
-                                # Add tokens
-                                $addedTokens = Add-OATHToken -Tokens $tokens
-                                
-                                if (-not $addedTokens -or $addedTokens.Count -eq 0) {
-                                    Write-Warning "Failed to add any tokens from inventory."
-                                }
-                                else {
-                                    # Process user assignments if requested and if there are any
-                                    if ($AssignToUsers) {
-                                        $assignmentCount = 0
-                                        $totalEligible = 0
-                                        
-                                        foreach ($token in $tokens) {
-                                            if ($token.assignTo -and $token.assignTo.id) {
-                                                $totalEligible++
-                                                $userId = $token.assignTo.id
-                                                
-                                                # Find the added token with matching serial number
-                                                $addedToken = $addedTokens | Where-Object { $_.serialNumber -eq $token.serialNumber } | Select-Object -First 1
-                                                
-                                                if ($addedToken) {
-                                                    Write-Verbose "Assigning token $($addedToken.id) to user $userId..."
-                                                    try {
-                                                        $success = Set-OATHTokenUser -TokenId $addedToken.id -UserId $userId -ErrorAction SilentlyContinue
-                                                        if ($success) {
-                                                            $assignmentCount++
-                                                            
-                                                            # Check if we should try to activate the token
-                                                            if ($token.PSObject.Properties.Name -contains 'activate' -and $token.activate -eq $true -and 
-                                                                $token.PSObject.Properties.Name -contains 'secretKey') {
-                                                                
-                                                                Write-Verbose "Attempting to auto-activate token $($addedToken.id)..."
-                                                                try {
-                                                                    $activateResult = Set-OATHTokenActive -TokenId $addedToken.id -UserId $userId -Secret $token.secretKey
-                                                                    if ($activateResult) {
-                                                                        Write-Verbose "Successfully activated token $($addedToken.id)."
-                                                                    }
-                                                                }
-                                                                catch {
-                                                                    Write-Warning "Failed to activate token $($addedToken.id): $_"
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                    catch {
-                                                        # Already logged in Set-OATHTokenUser
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        
-                                        if ($totalEligible -gt 0) {
-                                            Write-Host "Assigned $assignmentCount of $totalEligible tokens to users from inventory." -ForegroundColor Green
-                                        }
-                                    }
-                                    
-                                    Write-Host "Successfully imported $($addedTokens.Count) of $($tokens.Count) tokens from inventory." -ForegroundColor Green
-                                }
-                            }
-                        }
-                        
-                        # Step 2: Process assignments array if needed
-                        if ($processAssignments && $inputData.PSObject.Properties.Name -contains 'assignments') {
-                            $assignments = $inputData.assignments
-                            $failedAssignments = 0
-                            
-                            if ($assignments -and $assignments.Count -gt 0) {
-                                Write-Host "Processing $($assignments.Count) token assignments..." -ForegroundColor Cyan
-                                
-                                # Process existing tokens with new assignments
-                                foreach ($assignment in $assignments) {
-                                    if (-not $assignment.userId -or -not $assignment.tokenId) {
-                                        Write-Warning "Assignment missing userId or tokenId."
-                                        $failedAssignments++
-                                        continue
-                                    }
-                                    
-                                    # Validate token ID format
-                                    if (-not ($assignment.tokenId -match '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')) {
-                                        Write-Warning "Invalid token ID format in assignment: $($assignment.tokenId). Must be a valid GUID."
-                                        $failedAssignments++
-                                        continue
-                                    }
-                                    
-                                    # Resolve user ID if it's not a GUID
-                                    $userId = $assignment.userId
-                                    if (-not ($userId -match '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')) {
-                                        try {
-                                            $resolvedUser = Get-MgUserByIdentifier -Identifier $userId
-                                            if ($resolvedUser) {
-                                                Write-Verbose "Resolved user identifier '$userId' to ID: $($resolvedUser.id)"
-                                                $userId = $resolvedUser.id
-                                            }
-                                            else {
-                                                Write-Warning "Could not resolve user: $userId - Skipping assignment"
-                                                $failedAssignments++
-                                                continue
-                                            }
-                                        }
-                                        catch {
-                                            Write-Warning "Error resolving user $userId`: $_ - Skipping assignment"
-                                            $failedAssignments++
-                                            continue
-                                        }
-                                    }
-                                    
-                                    if ($Force -or $PSCmdlet.ShouldProcess($assignment.tokenId, "Assign to user $userId")) {
-                                        try {
-                                            $success = Set-OATHTokenUser -TokenId $assignment.tokenId -UserId $userId -Force:$Force -ErrorAction SilentlyContinue
-                                            if ($success) {
-                                                $processedAssignments++
-                                            }
-                                            else {
-                                                $failedAssignments++
-                                            }
-                                        }
-                                        catch {
-                                            # Error is already output by Set-OATHTokenUser
-                                            $failedAssignments++
-                                        }
-                                    }
-                                }
-                                
-                                Write-Host "Assigned $processedAssignments tokens to users ($failedAssignments failed)." -ForegroundColor Green
-                            }
-                        }
-                        
-                        # Return success if either inventory or assignments were processed
-                        if ($addedTokens -and $addedTokens.Count -gt 0) {
-                            return $addedTokens
-                        }
-                        elseif ($processedAssignments -gt 0) {
-                            return $true
-                        }
-                        elseif ($processInventory -eq $false -and $processAssignments -eq $true) {
-                            # This is a special case for UserAssignments where we processed assignments only
-                            return $processedAssignments -gt 0
-                        }
-                        else {
-                            # Only return false if nothing succeeded
-                            return $false
-                        }
+
+                if ($Format -eq 'CSV') {
+                    Write-Verbose "Loading CSV data from $FilePath with delimiter '$Delimiter'..."
+                    $csvData = @(Import-Csv -Path $FilePath -Delimiter $Delimiter)
+                    if ($csvData.Count -eq 0) {
+                        Write-Warning "No rows found in CSV file."
+                        return $false
                     }
-                    'CSV' {
-                        Write-Verbose "Loading CSV data from $FilePath with delimiter '$Delimiter'..."
-                        $csvData = Import-Csv -Path $FilePath -Delimiter $Delimiter
-                        $tokens = ConvertTo-TokenObjects -InputData $csvData -ProcessUserAssignments $AssignToUsers
-                        
-                        # Process the tokens as we do with inventory
-                        if ($tokens.Count -eq 0) {
-                            Write-Warning "No valid tokens found in CSV file."
-                            return $false
-                        }
-                        
-                        # Continue with normal inventory processing
-                        # ...
-                    }
+                    $tokens = ConvertTo-TokenObjects -InputData $csvData -ProcessUserAssignments $AssignToUsers
                 }
+                else {
+                    Write-Verbose "Loading JSON data from $FilePath..."
+                    $inputData = Get-Content -Path $FilePath -Raw | ConvertFrom-Json
+                }
+            }
+            elseif ($InputObject.PSObject.Properties.Name -contains 'inventory' -or $InputObject.PSObject.Properties.Name -contains 'assignments') {
+                # Same shape as a JSON file
+                $inputData = $InputObject
             }
             else {
-                # Process InputObject parameter handling
-                # ...existing code...
+                $items = @($InputObject)
+                $tokens = ConvertTo-TokenObjects -InputData $items -ProcessUserAssignments $AssignToUsers
             }
-            
-            # Process tokens
-            Write-Verbose "Processing $($tokens.Count) tokens for import..."
-            
-            # Confirm before proceeding
-            if (-not $Force -and -not $PSCmdlet.ShouldProcess("$($tokens.Count) tokens", "Import")) {
-                Write-Warning "Import canceled by user."
-                return $false
-            }
-            
-            # Add tokens
-            Write-Host "Adding $($tokens.Count) tokens to inventory..." -ForegroundColor Cyan
-            $addedTokens = Add-OATHToken -Tokens $tokens
-            
-            if (-not $addedTokens -or $addedTokens.Count -eq 0) {
-                Write-Warning "Failed to add any tokens."
-                return $false
-            }
-            
-            # Process user assignments if requested
-            if ($AssignToUsers) {
-                $assignmentCount = 0
-                $totalEligible = 0
-                
-                foreach ($token in $tokens) {
-                    if ($token.assignTo -and $token.assignTo.id) {
-                        $totalEligible++
-                        $userId = $token.assignTo.id
-                        
-                        # Find the added token with matching serial number
-                        $addedToken = $addedTokens | Where-Object { $_.serialNumber -eq $token.serialNumber } | Select-Object -First 1
-                        
-                        if ($addedToken) {
-                            Write-Verbose "Assigning token $($addedToken.id) to user $userId..."
-                            $success = Set-OATHTokenUser -TokenId $addedToken.id -UserId $userId
-                            if ($success) {
-                                $assignmentCount++
-                                
-                                # Check if we should try to activate the token
-                                if ($token.PSObject.Properties.Name -contains 'activate' -and $token.activate -eq $true -and 
-                                    $token.PSObject.Properties.Name -contains 'secretKey') {
-                                    
-                                    Write-Verbose "Attempting to auto-activate token $($addedToken.id)..."
-                                    try {
-                                        $activateResult = Set-OATHTokenActive -TokenId $addedToken.id -UserId $userId -Secret $token.secretKey
-                                        if ($activateResult) {
-                                            Write-Verbose "Successfully activated token $($addedToken.id)."
-                                        }
-                                    }
-                                    catch {
-                                        Write-Warning "Failed to activate token $($addedToken.id): $_"
-                                    }
-                                }
-                            }
-                        }
-                    }
+
+            if ($inputData) {
+                if (-not (Test-JsonSchema -JsonData $inputData -SchemaType $SchemaType)) {
+                    throw "Invalid JSON schema for type $SchemaType."
                 }
-                
-                if ($totalEligible -gt 0) {
-                    Write-Host "Assigned $assignmentCount of $totalEligible tokens to users." -ForegroundColor Green
+
+                $processInventory = $true
+                $processAssignments = $AssignToUsers
+                if ($SchemaType -eq 'UserAssignments' -and $inputData.PSObject.Properties.Name -contains 'assignments') {
+                    # Assignments for existing tokens take priority for this schema
+                    $processInventory = $false
+                    $processAssignments = $true
+                }
+                elseif ($SchemaType -eq 'Inventory') {
+                    $processAssignments = $false
+                }
+
+                if ($processInventory -and $inputData.PSObject.Properties.Name -contains 'inventory') {
+                    $tokens = ConvertTo-TokenObjects -InputData @($inputData.inventory) -ProcessUserAssignments $AssignToUsers
+                }
+                if ($processAssignments -and $inputData.PSObject.Properties.Name -contains 'assignments') {
+                    $assignments = @($inputData.assignments)
                 }
             }
-            
-            Write-Host "Successfully imported $($addedTokens.Count) of $($tokens.Count) tokens." -ForegroundColor Green
-            return $addedTokens
+
+            $addedTokens = @()
+            if ($null -ne $tokens) {
+                if ($tokens.Count -eq 0) {
+                    Write-Warning "No valid tokens found to import."
+                }
+                elseif ($Force -or $PSCmdlet.ShouldProcess("$($tokens.Count) tokens", "Import")) {
+                    $addedTokens = @(Import-TokenInventory -Tokens $tokens -AssignToUsers $AssignToUsers)
+                }
+                else {
+                    Write-Warning "Import canceled by user."
+                    return $false
+                }
+            }
+
+            $assignedCount = 0
+            if ($assignments) {
+                $assignedCount = Import-TokenAssignments -Assignments $assignments
+            }
+
+            if ($addedTokens.Count -gt 0) {
+                return $addedTokens
+            }
+            return ($assignedCount -gt 0)
         }
         catch {
             Write-Error "Error importing tokens: $_"
