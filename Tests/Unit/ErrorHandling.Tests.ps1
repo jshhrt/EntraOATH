@@ -61,3 +61,39 @@ Describe 'Failure reporting' {
         }
     }
 }
+
+Describe 'Assign and activate after an error that may hide a success' {
+    BeforeEach {
+        Mock Test-MgConnection -ModuleName OATHTokens { $true }
+        Mock Get-MgUserByIdentifier -ModuleName OATHTokens { @{ id = '11111111-1111-1111-1111-111111111111'; displayName = 'U' } }
+        # First read: the token before the call. Later reads: what Graph holds after the failed call.
+        $global:Reads = 0
+        Mock Resolve-OATHToken -ModuleName OATHTokens {
+            $global:Reads++
+            if ($global:Reads -eq 1) { [PSCustomObject]@{ Id = '22222222-2222-2222-2222-222222222222'; SerialNumber = 'S1'; Status = 'available'; AssignedToId = $null } }
+            else { [PSCustomObject]@{ Id = '22222222-2222-2222-2222-222222222222'; SerialNumber = 'S1'; Status = $global:After; AssignedToId = '11111111-1111-1111-1111-111111111111' } }
+        }
+        Mock Invoke-MgGraphWithErrorHandling -ModuleName OATHTokens {
+            throw (InModuleScope OATHTokens { New-GraphRequestException -StatusCode 400 -ErrorCode badRequest -GraphMessage 'already assigned' -Method POST -Uri u })
+        }
+    }
+
+    AfterAll {
+        Remove-Variable -Name Reads, After -Scope Global -ErrorAction SilentlyContinue
+    }
+
+    It 'reports success when a re-sent assignment errors but the token is assigned to the user' {
+        $global:After = 'assigned'
+        Set-OATHTokenUser -TokenId '22222222-2222-2222-2222-222222222222' -UserId u -Force 6>$null | Should -BeTrue
+    }
+
+    It 'reports success when a re-sent activation errors but the token is activated for the user' {
+        $global:After = 'activated'
+        (Set-OATHTokenActive -TokenId '22222222-2222-2222-2222-222222222222' -UserId u -VerificationCode 123456 6>$null).Success | Should -BeTrue
+    }
+
+    It 'still reports a failed activation when the token is not activated' {
+        $global:After = 'failedActivation'
+        (Set-OATHTokenActive -TokenId '22222222-2222-2222-2222-222222222222' -UserId u -VerificationCode 123456 -ErrorAction SilentlyContinue 6>$null).Success | Should -BeFalse
+    }
+}

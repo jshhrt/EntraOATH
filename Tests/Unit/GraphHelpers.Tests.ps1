@@ -272,15 +272,37 @@ Describe 'Retry policy' {
 }
 
 Describe 'Invoke-OATHGraphRawRequest' {
-    It 'switches the SDK retry handler off for the call and restores it, even when the call fails' {
+    It 'never changes the SDK request context (Set-MgRequestContext breaks app-only sessions)' {
         InModuleScope OATHTokens {
-            $script:maxRetry = 3
-            Mock Get-MgRequestContext { [PSCustomObject]@{ MaxRetry = $script:maxRetry } }
-            Mock Set-MgRequestContext { $script:maxRetry = $MaxRetry }
-            Mock Invoke-MgGraphRequest { $script:seen = $script:maxRetry; throw 'network down' }
-            { Invoke-OATHGraphRawRequest -Method GET -Uri 'https://graph.microsoft.com/beta/x' } | Should -Throw 'network down'
-            $script:seen | Should -Be 0
-            $script:maxRetry | Should -Be 3
+            Mock Set-MgRequestContext {}
+            Mock Invoke-MgGraphRequest { @{ ok = $true } }
+            $null = Invoke-OATHGraphRawRequest -Method POST -Uri 'https://graph.microsoft.com/beta/x' -Body '{}' -ContentType 'application/json'
+            Should -Invoke Set-MgRequestContext -Times 0
+        }
+    }
+
+    It 'recovers the status and Graph error from the exception the SDK throws after its own retries' {
+        InModuleScope OATHTokens {
+            Mock Invoke-MgGraphRequest {
+                # Stand-in for Microsoft.Kiota.Abstractions.ApiException (only loaded after the SDK's first request)
+                if (-not ('OATHTest.FakeApiException' -as [type])) {
+                    Add-Type -TypeDefinition 'namespace OATHTest { public class FakeApiException : System.Exception { public FakeApiException(string m) : base(m) {} public int ResponseStatusCode { get; set; } } }'
+                }
+                $api = [OATHTest.FakeApiException]::new('HTTP request failed with status code: GatewayTimeout.{"error": {"code": "gatewayTimeout", "message": "The gateway timed out"}}')
+                $api.ResponseStatusCode = 504
+                throw [System.AggregateException]::new('Too many retries performed.', [Exception[]]@($api, $api))
+            }
+            $raw = Invoke-OATHGraphRawRequest -Method POST -Uri 'https://graph.microsoft.com/beta/x' -Body '{}' -ContentType 'application/json'
+            $raw.StatusCode | Should -Be 504
+            $raw.SdkRetried | Should -BeTrue
+
+            Mock Invoke-OATHGraphRawRequest { [PSCustomObject]@{ StatusCode = 504; Headers = $null; Body = '{"error":{"code":"gatewayTimeout","message":"The gateway timed out"}}'; SdkRetried = $true } }
+            Mock Start-Sleep {}
+            $caught = $null
+            try { Invoke-MgGraphWithErrorHandling -Uri 'https://graph.microsoft.com/beta/x' } catch { $caught = $_ }
+            Should -Invoke Invoke-OATHGraphRawRequest -Times 1 -Exactly -Because 'the SDK already retried it'
+            Get-OATHGraphErrorMessage -ErrorRecord $caught | Should -BeExactly 'The gateway timed out (HTTP 504, gatewayTimeout)'
+            $caught.Exception.Data['Ambiguous'] | Should -BeTrue
         }
     }
 

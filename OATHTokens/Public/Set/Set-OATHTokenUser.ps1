@@ -133,11 +133,21 @@ function Set-OATHTokenUser {
             }
 
             $body = @{ device = @{ id = $TokenId } }
+            $response = $null
             try {
                 $response = Invoke-MgGraphWithErrorHandling -Method POST -Uri (Get-OATHUserMethodsUri -UserId $user.id -ApiVersion $ApiVersion) -Body $body
             }
             catch {
-                throw "Failed to assign token $displayName$serialDisplay to user $userName`: $(Get-OATHGraphErrorMessage -ErrorRecord $_)"
+                $failure = $_
+                # The SDK re-sends a POST after a timeout, so an assignment that worked can come back as
+                # an error. If the token is now assigned to this user, it worked.
+                $now = $null
+                try { $now = Resolve-OATHToken -TokenId $TokenId -ApiVersion $ApiVersion } catch { Write-Verbose "Re-check of token $TokenId failed: $_" }
+                if (-not ($now -and $now.AssignedToId -eq $user.id)) {
+                    throw "Failed to assign token $displayName$serialDisplay to user $userName`: $(Get-OATHGraphErrorMessage -ErrorRecord $failure)"
+                }
+                Write-Verbose "Graph reported an error ($(Get-OATHGraphErrorMessage -ErrorRecord $failure)), but the token is assigned to the user."
+                $response = @{ device = @{ status = $now.Status } }
             }
 
             $newStatus = $response.device.status

@@ -166,8 +166,13 @@ function Get-GraphErrorDetail {
 
 function Invoke-OATHGraphRawRequest {
     # Thin wrapper over Invoke-MgGraphRequest that never throws on HTTP errors and returns status,
-    # headers and body. Retries are left to Invoke-MgGraphWithErrorHandling, which knows which
-    # requests are safe to send again, so the SDK's own retry handler is switched off for the call.
+    # headers and body.
+    #
+    # The SDK's retry handler re-sends any request, POST and PATCH included, on 429/503/504 and then
+    # throws an AggregateException. It can't be switched off per call: Set-MgRequestContext breaks
+    # app-only (client secret) sessions in SDK 2.34 ("Authority host must be a TLS protected
+    # endpoint"). So the module doesn't retry those statuses again, and callers that create, assign
+    # or activate check the result after a failure.
     param(
         [string]$Method,
         [string]$Uri,
@@ -194,21 +199,6 @@ function Invoke-OATHGraphRawRequest {
         $params['Headers'] = $Headers
     }
 
-    # The SDK re-sends any request (including POST and PATCH) on 429/503/504. A create that was
-    # applied but answered with a timeout would then come back as a duplicate. The setting is
-    # per session and not saved, and is restored straight after the call.
-    $savedMaxRetry = $null
-    try {
-        $context = Get-MgRequestContext -ErrorAction Stop
-        if ($context -and $context.MaxRetry -gt 0) {
-            $savedMaxRetry = [int]$context.MaxRetry
-            Set-MgRequestContext -MaxRetry 0 -ErrorAction Stop | Out-Null
-        }
-    }
-    catch {
-        Write-Verbose "Could not turn off the Graph SDK's retry handler: $_"
-    }
-
     try {
         $responseBody = Invoke-MgGraphRequest @params
     }
@@ -225,8 +215,8 @@ function Invoke-OATHGraphRawRequest {
             }
         }
 
-        # If the SDK's retry handler could not be switched off, it throws after its own retries;
-        # recover the status code and error body from its ApiException
+        # After its own retries (429/503/504) the SDK throws; recover the status code and error body
+        # from its ApiException
         $apiException = $record.Exception
         if ($apiException -is [System.AggregateException]) { $apiException = $apiException.InnerExceptions | Select-Object -Last 1 }
         $apiStatus = 0
@@ -242,11 +232,6 @@ function Invoke-OATHGraphRawRequest {
             }
         }
         throw
-    }
-    finally {
-        if ($null -ne $savedMaxRetry) {
-            try { Set-MgRequestContext -MaxRetry $savedMaxRetry -ErrorAction Stop | Out-Null } catch { Write-Verbose "Could not restore the Graph SDK's MaxRetry: $_" }
-        }
     }
 
     return [PSCustomObject]@{
@@ -284,8 +269,9 @@ function Invoke-MgGraphWithErrorHandling {
 
     # GET, PUT and DELETE can be sent again safely. POST and PATCH (create, assign, activate) may have
     # been applied even when the answer was a timeout or server error, so they are only retried when
-    # Graph says it didn't process the request (429 throttling, 503 unavailable). Callers that create
-    # tokens check what exists after an ambiguous failure.
+    # Graph says it didn't process the request (429 throttling, 503 unavailable). The SDK has usually
+    # retried 429/503/504 already (SdkRetried); those aren't retried again. Callers that create,
+    # assign or activate check the result after an ambiguous failure.
     $idempotent = $Method.ToUpperInvariant() -in 'GET', 'HEAD', 'PUT', 'DELETE'
     $retryableStatusCodes = if ($idempotent) { @(408, 429, 500, 502, 503, 504) } else { @(429, 503) }
     $attempt = 0

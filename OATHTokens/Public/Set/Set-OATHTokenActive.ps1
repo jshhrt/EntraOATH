@@ -200,7 +200,15 @@ function Set-OATHTokenActive {
                 Invoke-MgGraphWithErrorHandling -Method POST -Uri $uri -Body $body | Out-Null
             }
             catch {
-                throw (Get-OATHGraphErrorMessage -ErrorRecord $_)
+                $failure = $_
+                # The SDK re-sends a POST after a timeout, so an activation that worked can come back as
+                # an error. If the token is now activated for this user, it worked.
+                $now = $null
+                try { $now = Resolve-OATHToken -TokenId $token.Id -ApiVersion $ApiVersion } catch { Write-Verbose "Re-check of token $($token.Id) failed: $_" }
+                if (-not ($now -and $now.Status -eq 'activated' -and $now.AssignedToId -eq $user.id)) {
+                    throw (Get-OATHGraphErrorMessage -ErrorRecord $failure)
+                }
+                Write-Verbose "Graph reported an error ($(Get-OATHGraphErrorMessage -ErrorRecord $failure)), but the token is activated for the user."
             }
 
             $verb = if ($assignFirst) { "assigned and activated" } else { "activated" }
