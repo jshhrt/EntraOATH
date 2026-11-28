@@ -78,10 +78,11 @@ function Show-OATHTokenMenu {
         # Prompt until the answer is one of the allowed values (case-insensitive) or blank for the default.
         # Returns the allowed value as written in -Allowed.
         function Read-MenuChoice {
-            param([string]$Prompt, [string[]]$Allowed, [string]$Default)
+            param([string]$Prompt, [string[]]$Allowed, [string]$Default, [string]$DefaultLabel)
 
+            if (-not $DefaultLabel) { $DefaultLabel = $Default }
             while ($true) {
-                $answer = "$(Read-Host "$Prompt ($($Allowed -join ', '); blank for $Default)")".Trim()
+                $answer = "$(Read-Host "$Prompt ($($Allowed -join ', '); blank for $DefaultLabel)")".Trim()
                 if (-not $answer) { return $Default }
                 $match = $Allowed | Where-Object { $_ -eq $answer } | Select-Object -First 1
                 if ($match) { return $match }
@@ -267,7 +268,7 @@ function Show-OATHTokenMenu {
                     # Add token with optional user assignment
                     $serialNumber = Read-Host "Enter token serial number"
                     $secretKey = Read-Host "Enter secret key"
-                    $secretFormat = Read-MenuChoice -Prompt "Enter secret format" -Allowed 'Base32', 'Hex', 'Text' -Default 'Base32'
+                    $secretFormat = Read-MenuChoice -Prompt "Enter secret format" -Allowed 'Base32', 'Hex', 'Text' -Default '' -DefaultLabel 'auto-detect'
                     $timeInterval = Read-MenuChoice -Prompt "Enter time interval in seconds" -Allowed '30', '60' -Default '30'
                     $hashFunction = Read-MenuChoice -Prompt "Enter hash function" -Allowed 'hmacsha1', 'hmacsha256' -Default 'hmacsha1'
                     $userId = "$(Read-Host "Enter user ID or UPN (optional, leave blank for no assignment)")".Trim()
@@ -277,11 +278,13 @@ function Show-OATHTokenMenu {
                     $params = @{
                         SerialNumber          = $serialNumber
                         SecretKey             = $secretKey
-                        SecretFormat          = $secretFormat
                         TimeIntervalInSeconds = [int]$timeInterval
                         HashFunction          = $hashFunction
                     }
                     
+                    # Blank format means auto-detect, as in Add-OATHToken
+                    if ($secretFormat) { $params['SecretFormat'] = $secretFormat }
+
                     # Only include UserId if it was provided
                     if (-not [string]::IsNullOrWhiteSpace($userId)) {
                         $params['UserId'] = $userId
@@ -395,10 +398,11 @@ function Show-OATHTokenMenu {
                         $userId = if ($tokenParam) { Read-UserIdentifier }
                         if ($tokenParam -and $userId) {
                             $secret = Read-Host "Enter token secret"
-                            $secretFormat = Read-MenuChoice -Prompt "Enter secret format" -Allowed 'Base32', 'Hex', 'Text' -Default 'Base32'
+                            $secretFormat = Read-MenuChoice -Prompt "Enter secret format" -Allowed 'Base32', 'Hex', 'Text' -Default '' -DefaultLabel 'auto-detect'
 
                             Write-Host "Activating token with generated TOTP code..." -ForegroundColor $headerColor
-                            $result = Set-OATHTokenActive @tokenParam -UserId $userId -Secret $secret -SecretFormat $secretFormat -ErrorAction SilentlyContinue
+                            $formatParam = if ($secretFormat) { @{ SecretFormat = $secretFormat } } else { @{} }
+                            $result = Set-OATHTokenActive @tokenParam @formatParam -UserId $userId -Secret $secret -ErrorAction SilentlyContinue
                             Write-ActivationResult -Result $result -SuccessMessage "Token activated successfully with generated TOTP code."
                         }
                     } catch {

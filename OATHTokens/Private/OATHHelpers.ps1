@@ -20,7 +20,7 @@ function Get-OATHUserMethodsUri {
         [Parameter(Mandatory = $true)][string]$UserId,
         [string]$ApiVersion = 'beta'
     )
-    return "https://graph.microsoft.com/$ApiVersion/users/$(ConvertTo-UserPathSegment -Identifier $UserId)/authentication/hardwareOathMethods"
+    return "https://graph.microsoft.com/$ApiVersion/users$(ConvertTo-UserPathSegment -Identifier $UserId)/authentication/hardwareOathMethods"
 }
 
 function ConvertTo-OATHTokenObject {
@@ -228,5 +228,5 @@ function Resolve-OATHSecretFormat {
     if ($value -cmatch '^[A-Z2-7]+=*$') { return 'Base32' }
     if ($value -match '^[0-9a-fA-F]+$' -and $value.Length % 2 -eq 0) { return 'Hex' }
     if ($value -match '^[A-Za-z2-7]+=*$') { return 'Base32' }
-    throw "Can't tell the secret key's format. Set secretFormat to base32, hex or text."
+    throw "Can't tell the secret key's format. Set secretFormat (or -SecretFormat) to base32, hex or text."
 }

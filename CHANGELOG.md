@@ -5,7 +5,7 @@ All notable changes to the OATH Tokens module will be documented in this file.
 ### Breaking changes
 - Users are looked up by object ID or user principal name only. The display-name and mail fallback, which could silently pick the wrong user, is removed.
 - `Remove-OATHToken` refuses assigned tokens (Entra can't delete them). Use the new `-UnassignFirst` switch to unassign and remove in one step.
-- `Set-OATHTokenActive` has two parameter sets (code or secret) with `-TokenId` or `-SerialNumber`, and assigns unassigned tokens instead of failing.
+- `Set-OATHTokenActive` assigns unassigned tokens instead of failing. Without `-SecretFormat`, `-Secret` is auto-detected the same way `Add-OATHToken` detects it, so a hex secret no longer needs `-SecretFormat Hex`.
 - Serial numbers are matched exactly and case-sensitively, as Entra does. Lookups that matched several tokens now fail instead of using the first match.
 - Hex and text secrets made only of Base32 characters are now converted. Earlier versions passed them through unchanged and stored the wrong secret. Tokens added that way don't accept codes from the physical token; re-add them with 0.7.0.
 - Assigning, activating, deactivating and unassigning need `UserAuthenticationMethod.ReadWrite.All` (or `UserAuthMethod-HardwareOATH.ReadWrite.All`), and user lookups need `User.Read.All`. Earlier versions only documented `Policy.ReadWrite.AuthenticationMethod` and `Directory.Read.All`.
@@ -15,7 +15,8 @@ All notable changes to the OATH Tokens module will be documented in this file.
 - `Set-OATHTokenActive` assigns and activates an unassigned token in one call (by ID or serial number), and accepts `-DisplayName`.
 - `Add-OATHToken` creates several tokens with Graph's bulk create, adds `-TimeIntervalInSeconds` and `-HashFunction`, accepts objects such as `Import-Csv` rows, and resolves UPNs in `assignTo`.
 - `Get-OATHToken` filters on the server, supports the `failedActivation` status (`-Status failedActivation`, `-FailedActivationOnly`), and `-UserId -Methods` reads a user's hardware OATH methods.
-- `Import-OATHToken -InputObject` works, and tokens with `activate = true` are assigned and activated.
+- `Import-OATHToken -InputObject` works, and tokens with `activate = true` (or yes, y, 1) are assigned and activated. Other values aren't treated as true; unrecognised ones give a warning.
+- `assignTo` can be a plain user ID or UPN as well as `@{ id = ... }`, so CSV files can hold it.
 - Menu options to deactivate a token and list failed activations.
 - Unit tests (run in CI) and a live-tenant test suite.
 
@@ -27,7 +28,11 @@ All notable changes to the OATH Tokens module will be documented in this file.
 - Errors from Graph are shown with their cause, such as a missing permission, the 5-method limit, a duplicate serial or secret, or a rejected code.
 - `-ErrorAction SilentlyContinue` no longer skips input validation in `Set-OATHTokenActive`.
 - Menu errors no longer end the session, and each failure is printed once.
-- Retries honour Graph's Retry-After header.
+- Retries honour Graph's Retry-After header. Creates, assigns and activations (POST and PATCH) are only re-sent after 429 or 503, which Graph sends before processing a request. A timeout no longer makes a token that was created report as a duplicate. After a timeout, `Add-OATHToken` checks which tokens were created. To keep this control, the module turns off the Graph SDK's own retries (`Set-MgRequestContext -MaxRetry`) for each call and restores the setting afterwards.
+- Gateway error pages that aren't JSON are retried for reads, and reported clearly otherwise, instead of failing with "Non-Json response".
+- `-Force` no longer overrides `-WhatIf` in `Set-OATHTokenUser`, `Import-OATHToken`, `Remove-OATHToken` and `Disable-OATHToken`.
+- Exporting tokens and importing them again (with a secretKey column added) restores their assignments, using the exported user ID. If that user isn't found, the token is added unassigned and a warning is shown.
+- `Get-OATHToken -SerialNumber` with an empty or whitespace-only value is an error. It no longer matches nothing silently, so it can't be mistaken for a filter.
 - The publish workflow skips versions that are already on the PowerShell Gallery instead of failing.
 
 ## [0.5.0] - 2025-03-25

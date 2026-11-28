@@ -165,7 +165,9 @@ function Get-GraphErrorDetail {
 }
 
 function Invoke-OATHGraphRawRequest {
-    # Thin wrapper over Invoke-MgGraphRequest that never throws on HTTP errors and returns status, headers and body
+    # Thin wrapper over Invoke-MgGraphRequest that never throws on HTTP errors and returns status,
+    # headers and body. Retries are left to Invoke-MgGraphWithErrorHandling, which knows which
+    # requests are safe to send again, so the SDK's own retry handler is switched off for the call.
     param(
         [string]$Method,
         [string]$Uri,
@@ -192,11 +194,66 @@ function Invoke-OATHGraphRawRequest {
         $params['Headers'] = $Headers
     }
 
-    $responseBody = Invoke-MgGraphRequest @params
+    # The SDK re-sends any request (including POST and PATCH) on 429/503/504. A create that was
+    # applied but answered with a timeout would then come back as a duplicate. The setting is
+    # per session and not saved, and is restored straight after the call.
+    $savedMaxRetry = $null
+    try {
+        $context = Get-MgRequestContext -ErrorAction Stop
+        if ($context -and $context.MaxRetry -gt 0) {
+            $savedMaxRetry = [int]$context.MaxRetry
+            Set-MgRequestContext -MaxRetry 0 -ErrorAction Stop | Out-Null
+        }
+    }
+    catch {
+        Write-Verbose "Could not turn off the Graph SDK's retry handler: $_"
+    }
+
+    try {
+        $responseBody = Invoke-MgGraphRequest @params
+    }
+    catch {
+        $record = $_
+        # An error page that isn't JSON (typically HTML from a gateway on 502/504). The SDK throws
+        # before setting the status code variable, so the status is unknown.
+        if ($record.FullyQualifiedErrorId -like 'InvokeGraphContentTypeException*') {
+            return [PSCustomObject]@{
+                StatusCode = $null
+                Headers    = $null
+                Body       = $null
+                NonJson    = $true
+            }
+        }
+
+        # If the SDK's retry handler could not be switched off, it throws after its own retries;
+        # recover the status code and error body from its ApiException
+        $apiException = $record.Exception
+        if ($apiException -is [System.AggregateException]) { $apiException = $apiException.InnerExceptions | Select-Object -Last 1 }
+        $apiStatus = 0
+        if ($apiException -and $apiException.PSObject.Properties['ResponseStatusCode'] -and [int]::TryParse("$($apiException.ResponseStatusCode)", [ref]$apiStatus) -and $apiStatus -ge 400) {
+            $text = "$($apiException.Message)"
+            $jsonStart = $text.IndexOf('{')
+            return [PSCustomObject]@{
+                StatusCode = $apiStatus
+                Headers    = $null
+                Body       = if ($jsonStart -ge 0) { $text.Substring($jsonStart) } else { $null }
+                NonJson    = $false
+                SdkRetried = $true
+            }
+        }
+        throw
+    }
+    finally {
+        if ($null -ne $savedMaxRetry) {
+            try { Set-MgRequestContext -MaxRetry $savedMaxRetry -ErrorAction Stop | Out-Null } catch { Write-Verbose "Could not restore the Graph SDK's MaxRetry: $_" }
+        }
+    }
+
     return [PSCustomObject]@{
         StatusCode = $statusCode
         Headers    = $responseHeaders
         Body       = $responseBody
+        NonJson    = $false
     }
 }
 
@@ -225,7 +282,12 @@ function Invoke-MgGraphWithErrorHandling {
         [int]$RetryDelaySeconds = 2
     )
 
-    $retryableStatusCodes = @(408, 429, 500, 502, 503, 504)
+    # GET, PUT and DELETE can be sent again safely. POST and PATCH (create, assign, activate) may have
+    # been applied even when the answer was a timeout or server error, so they are only retried when
+    # Graph says it didn't process the request (429 throttling, 503 unavailable). Callers that create
+    # tokens check what exists after an ambiguous failure.
+    $idempotent = $Method.ToUpperInvariant() -in 'GET', 'HEAD', 'PUT', 'DELETE'
+    $retryableStatusCodes = if ($idempotent) { @(408, 429, 500, 502, 503, 504) } else { @(429, 503) }
     $attempt = 0
 
     $requestBody = $null
@@ -241,14 +303,36 @@ function Invoke-MgGraphWithErrorHandling {
         $response = $result.Body
         $responseHeaders = $result.Headers
 
+        if ($result.NonJson) {
+            if ($idempotent -and $attempt -le $MaxRetries) {
+                $delay = $RetryDelaySeconds * [Math]::Pow(2, $attempt - 1)
+                Write-Warning "Graph returned a non-JSON error page (usually a gateway error). Retrying in $delay seconds (attempt $attempt of $MaxRetries)."
+                Start-Sleep -Seconds $delay
+                continue
+            }
+            $exception = [System.Exception]::new("Graph returned a non-JSON error page (usually a gateway timeout or error). The $Method request may or may not have been applied.")
+            $exception.Data['StatusCode'] = 0
+            $exception.Data['ErrorCode'] = 'nonJsonResponse'
+            $exception.Data['Ambiguous'] = $true
+            $exception.Data['Method'] = $Method
+            $exception.Data['Uri'] = $Uri
+            throw [System.Management.Automation.ErrorRecord]::new($exception, 'Graph.NonJsonResponse', [System.Management.Automation.ErrorCategory]::InvalidResult, $Uri)
+        }
+
         $status = [int]$result.StatusCode
         if ($status -lt 400) {
             return $response
         }
 
+        # A DELETE that timed out may already have been applied; its retry then finds nothing to delete
+        if ($status -eq 404 -and $attempt -gt 1 -and $Method -eq 'DELETE') {
+            Write-Verbose "DELETE returned 404 after a retry; the earlier attempt deleted it."
+            return $null
+        }
+
         $detail = Get-GraphErrorDetail -Response $response
 
-        if ($retryableStatusCodes -contains $status -and $attempt -le $MaxRetries) {
+        if (-not $result.SdkRetried -and $retryableStatusCodes -contains $status -and $attempt -le $MaxRetries) {
             # Prefer the server's Retry-After (seconds); otherwise back off exponentially
             $delay = $RetryDelaySeconds * [Math]::Pow(2, $attempt - 1)
             $retryAfter = $null
@@ -267,6 +351,9 @@ function Invoke-MgGraphWithErrorHandling {
 
         $errorRecord = New-GraphRequestException -StatusCode $status -ErrorCode $detail.ErrorCode -GraphMessage $detail.GraphMessage `
             -RequestId $detail.RequestId -Method $Method -Uri $Uri
+        # 408 and 5xx on a create/assign leave it unknown whether Graph applied the change
+        $errorRecord.Exception.Data['Ambiguous'] = ($status -eq 408 -or $status -ge 500)
+        $errorRecord.Exception.Data['Retried'] = ($attempt -gt 1 -or [bool]$result.SdkRetried)
         throw $errorRecord
     }
 }
@@ -364,7 +451,7 @@ function Get-MgUserByIdentifier {
         }
 
         $segment = ConvertTo-UserPathSegment -Identifier $value
-        $endpoint = "https://graph.microsoft.com/$ApiVersion/users/$segment`?`$select=id,userPrincipalName,displayName,userType"
+        $endpoint = "https://graph.microsoft.com/$ApiVersion/users$segment`?`$select=id,userPrincipalName,displayName,userType"
 
         try {
             return Invoke-MgGraphWithErrorHandling -Uri $endpoint
@@ -379,8 +466,13 @@ function Get-MgUserByIdentifier {
 }
 
 function ConvertTo-UserPathSegment {
-    # URL-encodes a user ID or UPN for use as /users/{segment}
+    # URL-encodes a user ID or UPN for use after /users. Returns '/{segment}', or for a UPN that starts
+    # with '$' the key syntax "('{upn}')": Graph reads /users/$x@y.com as a system segment and rejects it.
     param([Parameter(Mandatory = $true)][string]$Identifier)
 
-    return [uri]::EscapeDataString($Identifier)
+    if ($Identifier.StartsWith('$')) {
+        $quoted = [uri]::EscapeDataString(($Identifier -replace "'", "''")) -replace '%27', "'"
+        return "('$quoted')"
+    }
+    return "/$([uri]::EscapeDataString($Identifier))"
 }

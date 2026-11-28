@@ -70,6 +70,52 @@ Describe 'Import-OATHToken input shapes' {
         ($err -join ' ') | Should -Match "Item #1 is missing required 'serialNumber'"
     }
 
+    It 'uses only the first record for a repeated serial, for adding and for assigning/activating' {
+        $null = Import-OATHToken -InputObject @(
+            @{ serialNumber = 'DUP-A'; secretKey = 'JBSWY3DPEHPK3PXP' }
+            @{ serialNumber = 'DUP-A'; secretKey = 'GEZDGNBVGY3TQOJQ'; assignTo = @{ id = 'u2@example.com' }; activate = $true }
+        ) -Force -WarningVariable w -WarningAction SilentlyContinue 6>$null
+        $global:ImportAdded.Count | Should -Be 1
+        $global:ImportAdded[0].secretKey | Should -Be 'JBSWY3DPEHPK3PXP'
+        Should -Invoke Set-OATHTokenActive -ModuleName OATHTokens -Times 0
+        Should -Invoke Set-OATHTokenUser -ModuleName OATHTokens -Times 0
+        "$w" | Should -Match 'more than once'
+    }
+
+    It 'activates only for a clear yes (activate = <Value>)' -ForEach @(
+        @{ Value = 'true'; Expected = $true }, @{ Value = 'Y'; Expected = $true }, @{ Value = ' yes '; Expected = $true }, @{ Value = '1'; Expected = $true }, @{ Value = $true; Expected = $true }
+        @{ Value = 'N'; Expected = $false }, @{ Value = 'n'; Expected = $false }, @{ Value = 'off'; Expected = $false }, @{ Value = ' '; Expected = $false }
+        @{ Value = 'false '; Expected = $false }, @{ Value = $false; Expected = $false }, @{ Value = 'maybe'; Expected = $false }
+    ) {
+        $null = Import-OATHToken -InputObject @(@{ serialNumber = 'ACT-1'; secretKey = 'JBSWY3DPEHPK3PXP'; userId = 'u@example.com'; activate = $Value }) -Force -WarningAction SilentlyContinue 6>$null
+        Should -Invoke Set-OATHTokenActive -ModuleName OATHTokens -Times ([int]$Expected) -Exactly
+    }
+
+    It 'accepts assignTo as a plain UPN, as a CSV column holds it' {
+        $csv = Join-Path $TestDrive 'assign.csv'
+        @([PSCustomObject]@{ serialNumber = 'CSV-1'; secretKey = 'JBSWY3DPEHPK3PXP'; assignTo = 'user@example.com' }
+          [PSCustomObject]@{ serialNumber = 'CSV-2'; secretKey = 'JBSWY3DPEHPK3PXQ'; assignTo = '' }) | Export-Csv -Path $csv -NoTypeInformation
+        $null = Import-OATHToken -FilePath $csv -Force -WarningVariable w 6>$null
+        $global:ImportAdded[0].assignTo.id | Should -Be '11111111-1111-1111-1111-111111111111'
+        $global:ImportAdded[1].Contains('assignTo') | Should -BeFalse
+        $w | Should -BeNullOrEmpty
+    }
+
+    It 'restores the assignment from an export row by its AssignedToId' {
+        $row = [PSCustomObject]@{ Id = 'old'; SerialNumber = 'EXP-1'; Status = 'assigned'; LastUsed = ''; AssignedToId = '44444444-4444-4444-4444-444444444444'; AssignedToUpn = ''; secretKey = 'JBSWY3DPEHPK3PXP' }
+        $null = Import-OATHToken -InputObject @($row) -Force 6>$null
+        Should -Invoke Get-MgUserByIdentifier -ModuleName OATHTokens -ParameterFilter { $Identifier -eq '44444444-4444-4444-4444-444444444444' }
+        $global:ImportAdded[0].assignTo.id | Should -Be '11111111-1111-1111-1111-111111111111'
+    }
+
+    It 'adds an export row unassigned, with a warning, when its user is not in this tenant' {
+        Mock Get-MgUserByIdentifier -ModuleName OATHTokens { throw "User not found: $Identifier." }
+        $row = [PSCustomObject]@{ Id = 'old'; SerialNumber = 'EXP-2'; Status = 'assigned'; LastUsed = ''; AssignedToId = '44444444-4444-4444-4444-444444444444'; AssignedToUpn = ''; secretKey = 'JBSWY3DPEHPK3PXP' }
+        $null = Import-OATHToken -InputObject @($row) -Force -WarningVariable w -WarningAction SilentlyContinue 6>$null
+        $global:ImportAdded[0].Contains('assignTo') | Should -BeFalse
+        "$w" | Should -Match 'added unassigned'
+    }
+
     It 'imports JSON and CSV files' {
         $json = Join-Path $TestDrive 'tokens.json'
         @{ inventory = @(@{ serialNumber = 'J1'; secretKey = 'JBSWY3DPEHPK3PXP' }) } | ConvertTo-Json -Depth 5 | Set-Content $json

@@ -114,9 +114,11 @@ function Get-OATHToken {
                 'BySerial' {
                     $serial = "$SerialNumber".Trim()
                     if (-not $serial) {
-                        Get-FilteredTokens
+                        # Never fall back to the whole inventory: a blank cell piped into Remove-OATHToken
+                        # would otherwise delete every unassigned token
+                        throw "Serial number cannot be empty. Omit -SerialNumber to list all tokens."
                     }
-                    elseif (-not [System.Management.Automation.WildcardPattern]::ContainsWildcardCharacters($serial)) {
+                    if (-not [System.Management.Automation.WildcardPattern]::ContainsWildcardCharacters($serial)) {
                         Find-OATHTokenBySerial -SerialNumber $serial -ApiVersion $ApiVersion
                     }
                     else {
@@ -140,7 +142,8 @@ function Get-OATHToken {
                     }
                 }
                 'ByStatus' {
-                    $statusFilter = if ($Status) { $Status }
+                    # ValidateSet accepts any casing; send Graph the canonical enum spelling
+                    $statusFilter = if ($Status) { @('available', 'assigned', 'activated', 'failedActivation') | Where-Object { $_ -eq $Status } | Select-Object -First 1 }
                                     elseif ($AvailableOnly) { 'available' }
                                     elseif ($AssignedOnly) { 'assigned' }
                                     elseif ($ActivatedOnly) { 'activated' }

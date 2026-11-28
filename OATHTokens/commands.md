@@ -53,14 +53,14 @@ Add-OATHToken -Token <Object> [<CommonParameters>]
 |-----------|------|-------------|----------|---------|
 | SerialNumber | String | The unique serial number of the token (at most 32 characters) | Yes | |
 | SecretKey | String | The secret key for the token | Yes | |
-| SecretFormat | String | Format of the secret key (Base32, Hex, Text) | No | Base32 |
+| SecretFormat | String | Format of the secret key (Base32, Hex, Text). If omitted, upper-case Base32 is read as Base32, an even-length hex string as Hex, and lower-case Base32 as Base32. Text always needs `-SecretFormat Text`. | No | Detected |
 | Manufacturer | String | Manufacturer of the token | No | "Yubico" |
 | Model | String | Model of the token | No | "YubiKey" |
 | DisplayName | String | Friendly name | No | "<Manufacturer> <Model> (<SerialNumber>)" |
 | TimeIntervalInSeconds | Int32 | Code refresh interval: 30 or 60 | No | 30 |
 | HashFunction | String | hmacsha1 or hmacsha256 | No | hmacsha1 |
 | UserId | String | Object ID or UPN of a user to assign the token to on creation | No | |
-| Tokens / Token | Object | Hashtables or objects (for example from Import-Csv) with serialNumber, secretKey and the optional properties above, plus optional secretFormat and assignTo = @{ id = '<user ID>' }. Pipeline input is accepted. | Yes (in that parameter set) | |
+| Tokens / Token | Object | Hashtables or objects (for example from Import-Csv) with serialNumber, secretKey and the optional properties above, plus optional secretFormat and assignTo (a user ID or UPN, or @{ id = '<user ID or UPN>' }). Pipeline input is accepted. | Yes (in that parameter set) | |
 
 Returns the created tokens as returned by Graph. Duplicate serial numbers (case-sensitive) are skipped with a warning.
 
@@ -241,7 +241,7 @@ Set-OATHTokenActive
 | UserId | String | Object ID or UPN of the user | Yes | |
 | VerificationCode | String | Current 6-digit code from the token | Yes (or Secret) | |
 | Secret | String | Secret key; the code is generated with the token's time interval (30/60s) and hash function (SHA1/SHA256) | Yes (or VerificationCode) | |
-| SecretFormat | String | Format of the secret key (Base32, Hex, Text) | No | Base32 |
+| SecretFormat | String | Format of the secret key (Base32, Hex, Text). If omitted, upper-case Base32 is read as Base32, an even-length hex string as Hex, and lower-case Base32 as Base32. Text always needs `-SecretFormat Text`. | No | Detected |
 | DisplayName | String | Name shown in the user's Security info. Applied only when the token is assigned and activated in one call | No | |
 
 A rejected code leaves the token in the `failedActivation` status; run the command again with a new code. To deactivate an activated token, use `Disable-OATHToken`.

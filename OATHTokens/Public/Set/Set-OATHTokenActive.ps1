@@ -20,7 +20,8 @@
     The token's secret key, used to generate the code instead of -VerificationCode. The code is
     generated with the token's own time interval (30 or 60 seconds) and hash function (SHA1 or SHA256).
 .PARAMETER SecretFormat
-    The format of -Secret (Base32, Hex, or Text). Defaults to Base32.
+    The format of -Secret (Base32, Hex, or Text). If omitted, the format is detected the same way
+    Add-OATHToken detects it, so the same secret and format always produce a matching code.
 .PARAMETER DisplayName
     Optional friendly name for the token, shown to the user in Security info. Entra only applies it
     when the token is assigned and activated in one call (the token was unassigned); it is ignored
@@ -53,28 +54,35 @@
 #>
 
 function Set-OATHTokenActive {
-    [CmdletBinding(DefaultParameterSetName = 'Code', SupportsShouldProcess = $true)]
+    [CmdletBinding(DefaultParameterSetName = 'CodeById', SupportsShouldProcess = $true)]
     [OutputType([PSCustomObject])]
     param(
-        [Parameter(Position = 0, ValueFromPipelineByPropertyName = $true)]
+        # TokenId is positional only when activating by ID, so "-SerialNumber SN user code" still binds
+        # the user and code positionally, as in 0.6.1
+        [Parameter(ParameterSetName = 'CodeById', Mandatory = $true, Position = 0, ValueFromPipelineByPropertyName = $true)]
+        [Parameter(ParameterSetName = 'SecretById', Mandatory = $true, Position = 0, ValueFromPipelineByPropertyName = $true)]
         [Alias('Id')]
         [string]$TokenId,
 
-        [Parameter()]
+        [Parameter(ParameterSetName = 'CodeBySerial', Mandatory = $true)]
+        [Parameter(ParameterSetName = 'SecretBySerial', Mandatory = $true)]
         [string]$SerialNumber,
 
         [Parameter(Mandatory = $true, Position = 1)]
         [string]$UserId,
 
-        [Parameter(ParameterSetName = 'Code', Mandatory = $true, Position = 2)]
+        [Parameter(ParameterSetName = 'CodeById', Mandatory = $true, Position = 2)]
+        [Parameter(ParameterSetName = 'CodeBySerial', Mandatory = $true, Position = 2)]
         [string]$VerificationCode,
 
-        [Parameter(ParameterSetName = 'Secret', Mandatory = $true)]
+        [Parameter(ParameterSetName = 'SecretById', Mandatory = $true)]
+        [Parameter(ParameterSetName = 'SecretBySerial', Mandatory = $true)]
         [string]$Secret,
 
-        [Parameter(ParameterSetName = 'Secret')]
+        [Parameter(ParameterSetName = 'SecretById')]
+        [Parameter(ParameterSetName = 'SecretBySerial')]
         [ValidateSet('Base32', 'Hex', 'Text')]
-        [string]$SecretFormat = 'Base32',
+        [string]$SecretFormat,
 
         [Parameter()]
         [string]$DisplayName,
@@ -88,7 +96,7 @@ function Set-OATHTokenActive {
     }
 
     process {
-        $bySerial = $PSBoundParameters.ContainsKey('SerialNumber')
+        $bySerial = $PSCmdlet.ParameterSetName -like '*BySerial'
         $requestedSerial = if ($bySerial) { "$SerialNumber".Trim() } else { $null }
 
         if ($skipProcessing) {
@@ -107,12 +115,12 @@ function Set-OATHTokenActive {
         $user = $null
 
         try {
-            $byId = -not [string]::IsNullOrWhiteSpace($TokenId)
-            if ($byId -eq $bySerial) {
+            $byId = -not $bySerial
+            if ($byId -and [string]::IsNullOrWhiteSpace($TokenId)) {
                 throw "Specify either -TokenId or -SerialNumber."
             }
 
-            if ($PSCmdlet.ParameterSetName -eq 'Code' -and -not (Test-OATHVerificationCode -VerificationCode $VerificationCode)) {
+            if ($PSCmdlet.ParameterSetName -like 'Code*' -and -not (Test-OATHVerificationCode -VerificationCode $VerificationCode)) {
                 throw "Invalid verification code format. Must be a 6-digit number."
             }
 
@@ -147,10 +155,11 @@ function Set-OATHTokenActive {
             # Unassigned tokens (including a failed assign-and-activate) are assigned and activated in one call
             $assignFirst = -not $token.AssignedToId
 
-            if ($PSCmdlet.ParameterSetName -eq 'Secret') {
+            if ($PSCmdlet.ParameterSetName -like 'Secret*') {
                 $interval = if ($token.TimeInterval) { [int]$token.TimeInterval } else { 30 }
                 $hash = if ($token.HashFunction) { $token.HashFunction } else { 'hmacsha1' }
-                $VerificationCode = New-OATHVerificationCode -Secret $Secret -SecretFormat $SecretFormat -TimeInterval $interval -HashFunction $hash
+                $format = Resolve-OATHSecretFormat -Secret $Secret -Format $SecretFormat
+                $VerificationCode = New-OATHVerificationCode -Secret $Secret -SecretFormat $format -TimeInterval $interval -HashFunction $hash
                 Write-Verbose "Generated a verification code from the secret ($interval-second step, $hash)."
             }
 

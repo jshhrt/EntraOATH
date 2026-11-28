@@ -72,6 +72,8 @@ function Import-OATHToken {
     )
     
     begin {
+        # -Force only skips the prompt; -WhatIf still previews without changing anything
+        if ($Force -and -not $PSBoundParameters.ContainsKey('Confirm')) { $ConfirmPreference = 'None' }
         $skipProcessing = -not (Test-MgConnection)
         if ($skipProcessing) { return }
         
@@ -143,37 +145,53 @@ function Import-OATHToken {
                 if ($v = Get-ItemField $item 'secretFormat') { $token['secretFormat'] = "$v" }
 
                 # Activate after assigning (needs the secret, which Graph never returns)
-                $activateValue = Get-OATHItemValue $item 'activate'
-                if ($activateValue -and "$activateValue" -notin 'false', '0', 'no') {
+                $activateValue = "$(Get-OATHItemValue $item 'activate')".Trim().ToLowerInvariant()
+                if ($activateValue -in 'true', 'yes', 'y', '1') {
                     $token['activate'] = $true
+                }
+                elseif ($activateValue -notin '', 'false', 'no', 'n', '0', 'off') {
+                    Write-Warning "Token $serial`: activate value '$activateValue' isn't recognised (use true/false, yes/no or 1/0); the token won't be activated."
                 }
 
                 if ($ProcessUserAssignments) {
                     $userId = $null
+                    $fromExport = $false
                     $assignTo = Get-OATHItemValue $item 'assignTo'
-                    if ($null -ne $assignTo) {
+                    if ($assignTo -is [string] -and $assignTo.Trim()) {
+                        # A CSV column can only hold the user ID or UPN itself
+                        $userId = $assignTo
+                    }
+                    elseif ($null -ne $assignTo -and $assignTo -isnot [string]) {
                         $userId = Get-OATHItemValue $assignTo 'id'
                         if (-not $userId) {
-                            Write-Warning "Token $serial`: assignTo must be an object with an 'id' (user object ID or UPN)"
+                            Write-Warning "Token $serial`: assignTo must be a user ID or UPN, or an object with an 'id'"
                         }
                     }
                     elseif ($v = Get-ItemField $item 'userId') {
                         $userId = $v
                     }
-                    elseif ($isExportFormat -and ($v = Get-ItemField $item 'AssignedToUpn')) {
-                        $userId = $v
+                    elseif ($isExportFormat) {
+                        # Exports carry the assignee's object ID (Graph doesn't return the UPN). The ID
+                        # only means something in the tenant the export came from.
+                        if ($v = Get-ItemField $item 'AssignedToUpn', 'AssignedToId') {
+                            $userId = $v
+                            $fromExport = $true
+                            Write-Verbose "Token $serial`: restoring the exported assignment to $userId"
+                        }
                     }
 
                     $userId = "$userId".Trim()
                     if ($userId) {
-                        if (-not (Test-OATHTokenId -TokenId $userId -WarningAction SilentlyContinue)) {
+                        # Exported IDs are looked up too: an ID from another tenant would make Graph
+                        # reject the whole create instead of leaving the token unassigned
+                        if ($fromExport -or -not (Test-OATHTokenId -TokenId $userId -WarningAction SilentlyContinue)) {
                             try {
                                 $resolvedUser = Get-MgUserByIdentifier -Identifier $userId
                                 Write-Verbose "Resolved user identifier '$userId' to ID: $($resolvedUser.id)"
                                 $userId = $resolvedUser.id
                             }
                             catch {
-                                Write-Warning "Token $serial`: $_"
+                                Write-Warning "Token $serial`: $_ The token will be added unassigned."
                                 $userId = $null
                             }
                         }
@@ -227,6 +245,21 @@ function Import-OATHToken {
                 [bool]$AssignToUsers = $true
             )
 
+            # Only the first record for a serial is used: Add-OATHToken would skip the others, and they
+            # must not then assign or activate the token created from the first one
+            $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+            $unique = [System.Collections.Generic.List[object]]::new()
+            foreach ($token in $Tokens) {
+                $serial = "$($token.serialNumber)".Trim()
+                if ($seen.Add($serial)) {
+                    $unique.Add($token)
+                }
+                else {
+                    Write-Warning "Token with serial number $serial appears more than once in the input; only the first record is used."
+                }
+            }
+            $Tokens = @($unique)
+
             # Tokens that will be activated are created unassigned and then assigned and activated in one call.
             # Tokens that are only assigned are assigned as part of creation.
             $addRequests = foreach ($token in $Tokens) {
@@ -259,7 +292,8 @@ function Import-OATHToken {
                     if (-not $addedToken) { continue }
 
                     if ($token.activate) {
-                        $secret = "$($token.secretKey)" -replace '\s', ''
+                        # Same secret Add-OATHToken stored: Text verbatim, whitespace ignored for Base32/Hex
+                        $secret = "$($token.secretKey)"
                         $format = Resolve-OATHSecretFormat -Secret $secret -Format "$($token.secretFormat)"
                         $result = Set-OATHTokenActive -TokenId $addedToken.id -UserId $userId -Secret $secret -SecretFormat $format -ErrorAction SilentlyContinue
                         if ($result.Success) {
@@ -310,7 +344,7 @@ function Import-OATHToken {
                     $failed++
                     continue
                 }
-                if (-not ($Force -or $PSCmdlet.ShouldProcess($assignment.tokenId, "Assign to user $($assignment.userId)"))) {
+                if (-not $PSCmdlet.ShouldProcess($assignment.tokenId, "Assign to user $($assignment.userId)")) {
                     continue
                 }
                 if (Set-OATHTokenUser -TokenId $assignment.tokenId -UserId $assignment.userId -Force -ErrorAction SilentlyContinue) {
@@ -400,11 +434,11 @@ function Import-OATHToken {
                 if ($tokens.Count -eq 0) {
                     Write-Warning "No valid tokens found to import."
                 }
-                elseif ($Force -or $PSCmdlet.ShouldProcess("$($tokens.Count) tokens", "Import")) {
+                elseif ($PSCmdlet.ShouldProcess("$($tokens.Count) tokens", "Import")) {
                     $addedTokens = @(Import-TokenInventory -Tokens $tokens -AssignToUsers $AssignToUsers)
                 }
                 else {
-                    Write-Warning "Import canceled by user."
+                    if (-not $WhatIfPreference) { Write-Warning "Import canceled by user." }
                     return $false
                 }
             }

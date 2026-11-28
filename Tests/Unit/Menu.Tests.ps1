@@ -39,12 +39,18 @@ Describe 'Show-OATHTokenMenu input validation' {
         }
     }
 
-    It 'uses the defaults for blank answers' {
+    It 'uses the defaults for blank answers, and leaves a blank secret format to auto-detection' {
         $global:MenuAnswers = [System.Collections.Generic.Queue[string]]::new([string[]]@('1', 'SN-2', 'JBSWY3DPEHPK3PXP', '', '', '', '', '0', '0'))
         $null = Show-OATHTokenMenu -DefaultAction Add 6>$null
         Should -Invoke Add-OATHToken -ModuleName OATHTokens -Times 1 -Exactly -ParameterFilter {
-            $TimeIntervalInSeconds -eq 30 -and $HashFunction -eq 'hmacsha1' -and $SecretFormat -eq 'Base32'
+            $TimeIntervalInSeconds -eq 30 -and $HashFunction -eq 'hmacsha1' -and -not $PesterBoundParameters.ContainsKey('SecretFormat')
         }
+    }
+
+    It 'leaves a blank secret format to auto-detection when activating with a secret' {
+        $global:MenuAnswers = [System.Collections.Generic.Queue[string]]::new([string[]]@('5', 'SN-4', 'user@example.com', '0f1e2d3c4b5a6978', '', '0', '0'))
+        $null = Show-OATHTokenMenu -DefaultAction Add 6>$null
+        Should -Invoke Set-OATHTokenActive -ModuleName OATHTokens -Times 1 -Exactly -ParameterFilter { -not $PesterBoundParameters.ContainsKey('SecretFormat') }
     }
 
     It 'validates the secret format when activating with a secret' {

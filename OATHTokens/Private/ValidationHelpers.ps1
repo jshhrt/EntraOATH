@@ -123,24 +123,11 @@ function Test-OATHTokenId {
     )
     
     process {
-        try {
-            if ([string]::IsNullOrWhiteSpace($TokenId)) {
-                Write-Warning "Token ID cannot be empty"
-                return $false
-            }
-            
-            # GUID format validation
-            if (-not [regex]::IsMatch($TokenId, '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')) {
-                Write-Warning "Invalid Token ID format. Must be a valid GUID."
-                return $false
-            }
-            
-            return $true
-        }
-        catch {
-            Write-Error "Error validating Token ID: $_"
-            return $false
-        }
+        # A plain predicate: callers report the problem in their own words, and a warning here would
+        # land in the caller's -WarningVariable even when it is suppressed (for example when a UPN is
+        # checked to see whether it needs resolving)
+        if ([string]::IsNullOrWhiteSpace($TokenId)) { return $false }
+        return [regex]::IsMatch($TokenId.Trim(), '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')
     }
 }
 

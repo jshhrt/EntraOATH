@@ -196,3 +196,113 @@ Describe 'New-OATHVerificationCode' {
         }
     }
 }
+
+Describe 'Retry policy' {
+    BeforeEach {
+        InModuleScope OATHTokens { Mock Start-Sleep {} }
+    }
+
+    It 'retries GET on <Status> but does not re-send POST or PATCH' -ForEach @(
+        @{ Status = 504 }, @{ Status = 502 }, @{ Status = 500 }, @{ Status = 408 }
+    ) {
+        InModuleScope OATHTokens -Parameters $_ {
+            param($Status)
+            $script:calls = 0
+            Mock Invoke-OATHGraphRawRequest {
+                $script:calls++
+                if ($script:calls -eq 1) { [PSCustomObject]@{ StatusCode = $Status; Headers = @{}; Body = @{ error = @{ code = 'x'; message = 'gateway' } } } }
+                else { [PSCustomObject]@{ StatusCode = 200; Headers = @{}; Body = @{ ok = $true } } }
+            }
+            (Invoke-MgGraphWithErrorHandling -Uri 'https://graph.microsoft.com/beta/x' -WarningAction SilentlyContinue).ok | Should -BeTrue
+
+            foreach ($method in 'POST', 'PATCH') {
+                $script:calls = 0
+                $caught = $null
+                try { Invoke-MgGraphWithErrorHandling -Uri 'https://graph.microsoft.com/beta/x' -Method $method -Body @{ a = 1 } -WarningAction SilentlyContinue } catch { $caught = $_ }
+                $script:calls | Should -Be 1 -Because "$method may have been applied"
+                $caught.Exception.Data['Ambiguous'] | Should -BeTrue
+            }
+        }
+    }
+
+    It 'retries POST on 429 and 503, which Graph sends before processing the request' {
+        InModuleScope OATHTokens {
+            foreach ($status in 429, 503) {
+                $script:calls = 0
+                Mock Invoke-OATHGraphRawRequest {
+                    $script:calls++
+                    if ($script:calls -eq 1) { [PSCustomObject]@{ StatusCode = $status; Headers = @{}; Body = @{ error = @{ code = 'x'; message = 'busy' } } } }
+                    else { [PSCustomObject]@{ StatusCode = 201; Headers = @{}; Body = @{ ok = $true } } }
+                }
+                (Invoke-MgGraphWithErrorHandling -Uri 'https://graph.microsoft.com/beta/x' -Method POST -Body @{ a = 1 } -WarningAction SilentlyContinue).ok | Should -BeTrue
+                $script:calls | Should -Be 2
+            }
+        }
+    }
+
+    It 'treats a 404 on a retried DELETE as already deleted' {
+        InModuleScope OATHTokens {
+            $script:calls = 0
+            Mock Invoke-OATHGraphRawRequest {
+                $script:calls++
+                if ($script:calls -eq 1) { [PSCustomObject]@{ StatusCode = 504; Headers = @{}; Body = @{ error = @{ code = 'x'; message = 'timeout' } } } }
+                else { [PSCustomObject]@{ StatusCode = 404; Headers = @{}; Body = @{ error = @{ code = 'notFound'; message = 'gone' } } } }
+            }
+            { Invoke-MgGraphWithErrorHandling -Uri 'https://graph.microsoft.com/beta/x' -Method DELETE -WarningAction SilentlyContinue } | Should -Not -Throw
+        }
+    }
+
+    It 'retries a GET that got a non-JSON error page, and reports one on POST as possibly applied' {
+        InModuleScope OATHTokens {
+            $script:calls = 0
+            Mock Invoke-OATHGraphRawRequest {
+                $script:calls++
+                if ($script:calls -eq 1) { [PSCustomObject]@{ StatusCode = $null; Headers = $null; Body = $null; NonJson = $true } }
+                else { [PSCustomObject]@{ StatusCode = 200; Headers = @{}; Body = @{ ok = $true }; NonJson = $false } }
+            }
+            (Invoke-MgGraphWithErrorHandling -Uri 'https://graph.microsoft.com/beta/x' -WarningAction SilentlyContinue).ok | Should -BeTrue
+
+            Mock Invoke-OATHGraphRawRequest { [PSCustomObject]@{ StatusCode = $null; Headers = $null; Body = $null; NonJson = $true } }
+            $caught = $null
+            try { Invoke-MgGraphWithErrorHandling -Uri 'https://graph.microsoft.com/beta/x' -Method POST -Body @{ a = 1 } } catch { $caught = $_ }
+            $caught.Exception.Data['Ambiguous'] | Should -BeTrue
+            Get-OATHGraphErrorMessage -ErrorRecord $caught | Should -Match 'non-JSON'
+        }
+    }
+}
+
+Describe 'Invoke-OATHGraphRawRequest' {
+    It 'switches the SDK retry handler off for the call and restores it, even when the call fails' {
+        InModuleScope OATHTokens {
+            $script:maxRetry = 3
+            Mock Get-MgRequestContext { [PSCustomObject]@{ MaxRetry = $script:maxRetry } }
+            Mock Set-MgRequestContext { $script:maxRetry = $MaxRetry }
+            Mock Invoke-MgGraphRequest { $script:seen = $script:maxRetry; throw 'network down' }
+            { Invoke-OATHGraphRawRequest -Method GET -Uri 'https://graph.microsoft.com/beta/x' } | Should -Throw 'network down'
+            $script:seen | Should -Be 0
+            $script:maxRetry | Should -Be 3
+        }
+    }
+
+    It 'reports a non-JSON error page instead of throwing the SDK message' {
+        InModuleScope OATHTokens {
+            Mock Get-MgRequestContext { [PSCustomObject]@{ MaxRetry = 0 } }
+            Mock Invoke-MgGraphRequest {
+                $ex = [System.Management.Automation.ValidationMetadataException]::new("Request returned Non-Json response of Detect, Please specify '-OutputFilePath'")
+                $PSCmdlet.ThrowTerminatingError([System.Management.Automation.ErrorRecord]::new($ex, 'InvokeGraphContentTypeException', 'InvalidOperation', $null))
+            }
+            (Invoke-OATHGraphRawRequest -Method GET -Uri 'https://graph.microsoft.com/beta/x').NonJson | Should -BeTrue
+        }
+    }
+}
+
+Describe 'Get-MgUserByIdentifier key syntax' {
+    It 'uses the quoted key syntax for a UPN starting with $' {
+        InModuleScope OATHTokens {
+            Mock Invoke-OATHGraphRawRequest { [PSCustomObject]@{ StatusCode = 200; Headers = @{}; Body = @{ id = 'u1' } } }
+            (Get-MgUserByIdentifier -Identifier "`$o'neil@contoso.com").id | Should -Be 'u1'
+            Should -Invoke Invoke-OATHGraphRawRequest -ParameterFilter { $Uri -like "*/users('%24o''neil%40contoso.com')?*" }
+            Get-OATHUserMethodsUri -UserId "`$adele@contoso.com" | Should -BeLike "*/users('%24adele%40contoso.com')/authentication/*"
+        }
+    }
+}

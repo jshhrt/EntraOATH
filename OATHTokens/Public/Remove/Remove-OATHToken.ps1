@@ -58,6 +58,8 @@ function Remove-OATHToken {
     )
 
     begin {
+        # -Force only skips the prompt; -WhatIf still previews without changing anything
+        if ($Force -and -not $PSBoundParameters.ContainsKey('Confirm')) { $ConfirmPreference = 'None' }
         $skipProcessing = -not (Test-MgConnection)
 
         $successCount = 0
@@ -87,8 +89,8 @@ function Remove-OATHToken {
             }
 
             $action = if ($isAssigned) { "Unassign from $($token.AssignedToName) and remove" } else { "Remove" }
-            if (-not ($Force -or $PSCmdlet.ShouldProcess("Token $displayName$serialDisplay", $action))) {
-                Write-Warning "Removal of token $displayName$serialDisplay was canceled by user."
+            if (-not $PSCmdlet.ShouldProcess("Token $displayName$serialDisplay", $action)) {
+                if (-not $WhatIfPreference) { Write-Warning "Removal of token $displayName$serialDisplay was canceled by user." }
                 return $false
             }
 

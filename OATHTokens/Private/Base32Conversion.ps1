@@ -40,13 +40,14 @@ function ConvertTo-Base32 {
         function Get-BytesFromHex {
             param([string]$hexString)
             
-            # Clean the input: remove spaces, dashes, and make lowercase
-            $hexString = $hexString -replace '[-: ]', ''
+            # Ignore whitespace (including tabs and newlines), dashes and colons between byte pairs
+            $hexString = $hexString -replace '[\s:-]', ''
             
             # Validate hex string unless explicitly skipped
             if (-not $NoValidation) {
                 if (-not [regex]::IsMatch($hexString, '^[0-9a-fA-F]+$')) {
-                    throw "Invalid hexadecimal string: $hexString"
+                    # Never include the input: it is a secret
+                    throw "Invalid hexadecimal string: the secret contains characters other than 0-9 and A-F."
                 }
                 
                 if ($hexString.Length % 2 -ne 0) {
@@ -159,7 +160,7 @@ function ConvertFrom-Base32 {
             $binaryString = ""
             foreach ($char in $Base32String.ToCharArray()) {
                 if (-not $alphabetLookup.ContainsKey($char)) {
-                    throw "Invalid Base32 character: $char"
+                    throw "Invalid Base32 character in the secret. Allowed characters are A-Z and 2-7."
                 }
                 
                 $value = $alphabetLookup[$char]

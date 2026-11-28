@@ -72,6 +72,8 @@ function Set-OATHTokenUser {
     )
 
     begin {
+        # -Force only skips the prompt; -WhatIf still previews without changing anything
+        if ($Force -and -not $PSBoundParameters.ContainsKey('Confirm')) { $ConfirmPreference = 'None' }
         $skipProcessing = -not (Test-MgConnection)
     }
 
@@ -96,8 +98,8 @@ function Set-OATHTokenUser {
 
                 $assignedToName = if ($token.AssignedToName) { $token.AssignedToName } else { $token.AssignedToId }
 
-                if (-not ($Force -or $PSCmdlet.ShouldProcess("Token $displayName$serialDisplay from user $assignedToName", "Unassign"))) {
-                    Write-Warning "Unassignment canceled by user."
+                if (-not $PSCmdlet.ShouldProcess("Token $displayName$serialDisplay from user $assignedToName", "Unassign")) {
+                    if (-not $WhatIfPreference) { Write-Warning "Unassignment canceled by user." }
                     return $false
                 }
 
@@ -125,8 +127,8 @@ function Set-OATHTokenUser {
                 throw "Token $displayName$serialDisplay is already assigned to user $assignedToName ($($token.AssignedToId)). Unassign it first."
             }
 
-            if (-not ($Force -or $PSCmdlet.ShouldProcess("Token $displayName$serialDisplay", "Assign to user $userName"))) {
-                Write-Warning "Assignment canceled by user."
+            if (-not $PSCmdlet.ShouldProcess("Token $displayName$serialDisplay", "Assign to user $userName")) {
+                if (-not $WhatIfPreference) { Write-Warning "Assignment canceled by user." }
                 return $false
             }
 

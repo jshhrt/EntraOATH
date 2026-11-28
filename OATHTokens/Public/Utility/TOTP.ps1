@@ -78,7 +78,7 @@ function Get-TOTP {
             foreach ($char in $Base32.ToCharArray()) {
                 $index = $Alphabet.IndexOf($char)
                 if ($index -lt 0) {
-                    throw "Invalid Base32 character: $char"
+                    throw "Invalid Base32 character in the secret. Allowed characters are A-Z and 2-7."
                 }
                 
                 $bitsBuffer += [Convert]::ToString($index, 2).PadLeft(5, '0')
@@ -104,7 +104,7 @@ function Get-TOTP {
             param([string]$HexString)
             
             # Clean up the hex string (remove spaces, dashes, etc.)
-            $HexString = $HexString -replace '[-: ]', ''
+            $HexString = $HexString -replace '[\s:-]', ''
             
             # Ensure it's even length
             if ($HexString.Length % 2 -ne 0) {

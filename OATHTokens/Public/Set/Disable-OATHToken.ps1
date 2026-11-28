@@ -60,6 +60,8 @@ function Disable-OATHToken {
     )
 
     begin {
+        # -Force only skips the prompt; -WhatIf still previews without changing anything
+        if ($Force -and -not $PSBoundParameters.ContainsKey('Confirm')) { $ConfirmPreference = 'None' }
         $skipProcessing = -not (Test-MgConnection)
     }
 
@@ -111,11 +113,11 @@ function Disable-OATHToken {
                 }
             }
 
-            if (-not ($Force -or $PSCmdlet.ShouldProcess("Token $tokenName$serialDisplay for user $userName", "Deactivate"))) {
-                Write-Warning "Deactivation canceled by user."
+            if (-not $PSCmdlet.ShouldProcess("Token $tokenName$serialDisplay for user $userName", "Deactivate")) {
+                if (-not $WhatIfPreference) { Write-Warning "Deactivation canceled by user." }
                 return [PSCustomObject]@{
                     Success      = $false
-                    Reason       = "Canceled by user"
+                    Reason       = $(if ($WhatIfPreference) { "WhatIf: no change made" } else { "Canceled by user" })
                     TokenId      = $token.Id
                     SerialNumber = $token.SerialNumber
                     UserId       = $token.AssignedToId

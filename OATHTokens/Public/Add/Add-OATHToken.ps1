@@ -11,7 +11,7 @@
     An array of token objects (hashtables or objects, for example from Import-Csv). Each needs at
     least serialNumber and secretKey. Optional: manufacturer, model, displayName,
     timeIntervalInSeconds (30 or 60), hashFunction (hmacsha1 or hmacsha256), secretFormat
-    (base32, hex, text) and assignTo = @{ id = '<user object ID or UPN>' }.
+    (base32, hex, text) and assignTo: a user object ID or UPN, or @{ id = '<user object ID or UPN>' }.
 .PARAMETER Token
     A single token object, with the same properties as -Tokens.
 .PARAMETER SerialNumber
@@ -19,7 +19,9 @@
 .PARAMETER SecretKey
     The secret key of the token to add when using the simplified parameter set.
 .PARAMETER SecretFormat
-    The format of the provided SecretKey (Base32, Hex, or Text). Defaults to Base32.
+    The format of the provided SecretKey (Base32, Hex, or Text). If omitted, the format is detected:
+    upper-case Base32 is Base32, an even-length hex string is Hex, and lower-case Base32 is Base32.
+    Text secrets always need -SecretFormat Text.
 .PARAMETER Manufacturer
     The manufacturer of the token to add. Defaults to "Yubico".
 .PARAMETER Model
@@ -81,7 +83,7 @@ function Add-OATHToken {
 
         [Parameter(ParameterSetName = 'Simple')]
         [ValidateSet('Base32', 'Hex', 'Text')]
-        [string]$SecretFormat = 'Base32',
+        [string]$SecretFormat,
 
         [Parameter(ParameterSetName = 'Simple')]
         [string]$Manufacturer = 'Yubico',
@@ -141,8 +143,9 @@ function Add-OATHToken {
             if (-not $serial) { throw "Missing the required 'serialNumber' property." }
             if ($serial.Length -gt 32) { throw "Serial number '$serial' is $($serial.Length) characters; Entra allows at most 32." }
 
-            $secret = "$(Get-OATHItemValue $Item 'secretKey')" -replace '\s', ''
-            if (-not $secret) { throw "Token $serial is missing the required 'secretKey' property." }
+            # Kept verbatim: Text secrets may contain spaces. ConvertTo-Base32 ignores whitespace in Base32 and Hex.
+            $secret = "$(Get-OATHItemValue $Item 'secretKey')"
+            if ([string]::IsNullOrWhiteSpace($secret)) { throw "Token $serial is missing the required 'secretKey' property." }
 
             try {
                 $format = Resolve-OATHSecretFormat -Secret $secret -Format "$(Get-OATHItemValue $Item 'secretFormat')"
@@ -181,8 +184,12 @@ function Add-OATHToken {
                 displayName           = $displayNameValue
             }
 
+            # assignTo is a user ID or UPN (the only shape a CSV column can hold) or an object with an id
             $assignTo = Get-OATHItemValue $Item 'assignTo'
-            $assigneeId = "$(Get-OATHItemValue $assignTo 'id')".Trim()
+            $assigneeId = if ($assignTo -is [string]) { $assignTo.Trim() } else { "$(Get-OATHItemValue $assignTo 'id')".Trim() }
+            if ($null -ne $assignTo -and $assignTo -isnot [string] -and -not $assigneeId) {
+                throw "Token $serial`: assignTo must be a user ID or UPN, or an object with an 'id'."
+            }
             if ($assigneeId -and $assigneeId -ne 'null') {
                 # Graph needs the user's object ID; resolve a UPN once per run
                 if (-not (Test-OATHTokenId -TokenId $assigneeId -WarningAction SilentlyContinue)) {
@@ -197,19 +204,66 @@ function Add-OATHToken {
             return $request
         }
 
+        function Find-CreatedToken {
+            # After a failed or ambiguous create, returns the token if this run created it, else $null.
+            # A serial that wasn't in the inventory at the start but exists now was created by this run
+            # (for example, Graph applied a request but answered with a timeout).
+            param($Request, [switch]$Ambiguous)
+
+            if (-not $inventoryKnown -and -not $Ambiguous) { return $null }
+            if ($existingSerials.Contains($Request.serialNumber)) { return $null }
+
+            # New tokens can take a few seconds to show up in filtered reads
+            $attempts = if ($Ambiguous) { 3 } else { 1 }
+            for ($i = 1; $i -le $attempts; $i++) {
+                try {
+                    $found = Find-OATHTokenBySerial -SerialNumber $Request.serialNumber -ApiVersion $ApiVersion
+                    if ($found.Count -gt 0) { return $found[0] }
+                }
+                catch {
+                    Write-Verbose "Lookup of $($Request.serialNumber) failed: $_"
+                }
+                if ($i -lt $attempts) { Start-Sleep -Seconds 2 }
+            }
+            return $null
+        }
+
+        function Test-AmbiguousFailure {
+            # True when Graph may have applied the request anyway: a timeout, a 5xx, a non-JSON error
+            # page, or a failure with no HTTP status at all (for example a client-side timeout)
+            param($ErrorRecord)
+            $data = $ErrorRecord.Exception.Data
+            return [bool]($data['Ambiguous'] -or -not $data.Contains('StatusCode'))
+        }
+
+        function Write-AddedToken {
+            param($Request)
+            Write-Host "Successfully added token with serial number: $($Request.serialNumber)" -ForegroundColor Green
+            if ($Request.Contains('assignTo')) {
+                Write-Host "  Token was assigned to user: $($Request.assignTo.id)" -ForegroundColor Green
+            }
+        }
+
         function Add-SingleToken {
             param($Request)
 
             try {
                 $response = Invoke-MgGraphWithErrorHandling -Method POST -Uri $baseEndpoint -Body $Request
-                Write-Host "Successfully added token with serial number: $($Request.serialNumber)" -ForegroundColor Green
-                if ($Request.Contains('assignTo')) {
-                    Write-Host "  Token was assigned to user: $($Request.assignTo.id)" -ForegroundColor Green
-                }
+                Write-AddedToken -Request $Request
                 return $response
             }
             catch {
-                Write-Warning "Failed to add token with serial number $($Request.serialNumber): $(Get-OATHGraphErrorMessage -ErrorRecord $_)"
+                $record = $_
+                $ambiguous = Test-AmbiguousFailure -ErrorRecord $record
+                if ($ambiguous -or $record.Exception.Data['ErrorCode'] -eq 'oathTokenNotUnique') {
+                    $created = Find-CreatedToken -Request $Request -Ambiguous:$ambiguous
+                    if ($created) {
+                        Write-Verbose "Token $($Request.serialNumber) was created even though Graph reported: $(Get-OATHGraphErrorMessage -ErrorRecord $record)"
+                        Write-AddedToken -Request $Request
+                        return $created
+                    }
+                }
+                Write-Warning "Failed to add token with serial number $($Request.serialNumber): $(Get-OATHGraphErrorMessage -ErrorRecord $record)"
                 return $null
             }
         }
@@ -226,12 +280,13 @@ function Add-OATHToken {
                 $simple = [ordered]@{
                     serialNumber          = $SerialNumber
                     secretKey             = $SecretKey
-                    secretFormat          = $SecretFormat
                     manufacturer          = $Manufacturer
                     model                 = $Model
                     timeIntervalInSeconds = $TimeIntervalInSeconds
                     hashFunction          = $HashFunction
                 }
+                # Without -SecretFormat the format is detected, as for -Tokens input
+                if ($PSBoundParameters.ContainsKey('SecretFormat')) { $simple.secretFormat = $SecretFormat }
                 if ($DisplayName) { $simple.displayName = $DisplayName }
                 if ($simpleAssigneeId) { $simple.assignTo = @{ id = $simpleAssigneeId } }
                 $inputItems.Add($simple)
@@ -255,10 +310,12 @@ function Add-OATHToken {
         # One inventory read for duplicate detection. Graph also rejects duplicates, but checking first
         # keeps a single duplicate from failing a whole bulk batch.
         $existingSerials = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+        $inventoryKnown = $false
         try {
             foreach ($existing in (Invoke-MgGraphPagedRequest -Uri $baseEndpoint)) {
                 [void]$existingSerials.Add("$($existing.serialNumber)")
             }
+            $inventoryKnown = $true
         }
         catch {
             Write-Warning "Failed to retrieve existing tokens for duplicate checking: $(Get-OATHGraphErrorMessage -ErrorRecord $_)"
@@ -318,12 +375,13 @@ function Add-OATHToken {
             catch {
                 # The request may have succeeded server-side even if the gateway timed out, so check which
                 # tokens exist before retrying the rest one at a time
-                Write-Warning "Bulk create of $($batch.Count) tokens failed ($(Get-OATHGraphErrorMessage -ErrorRecord $_)). Checking which were created and retrying the rest one at a time."
+                $bulkAmbiguous = Test-AmbiguousFailure -ErrorRecord $_
+                $next = if ($bulkAmbiguous) { 'Checking which were created and retrying the rest one at a time.' } else { 'Retrying them one at a time.' }
+                Write-Warning "Bulk create of $($batch.Count) tokens failed ($(Get-OATHGraphErrorMessage -ErrorRecord $_)). $next"
                 foreach ($request in $batch) {
-                    $existing = $null
-                    try { $existing = @(Find-OATHTokenBySerial -SerialNumber $request.serialNumber -ApiVersion $ApiVersion) | Select-Object -First 1 } catch { $existing = $null }
+                    $existing = if ($bulkAmbiguous) { Find-CreatedToken -Request $request -Ambiguous } else { $null }
                     if ($existing) {
-                        Write-Host "Successfully added token with serial number: $($request.serialNumber)" -ForegroundColor Green
+                        Write-AddedToken -Request $request
                         $successCount++
                         $results.Add($existing)
                         continue
@@ -340,7 +398,7 @@ function Add-OATHToken {
                 $request = $batch[$i]
                 $match = $created | Where-Object { $_.serialNumber -ceq $request.serialNumber -and $_.id } | Select-Object -First 1
                 if ($match) {
-                    Write-Host "Successfully added token with serial number: $($request.serialNumber)" -ForegroundColor Green
+                    Write-AddedToken -Request $request
                     $successCount++
                     $results.Add($match)
                     continue
@@ -348,7 +406,15 @@ function Add-OATHToken {
 
                 $entry = if ($created.Count -eq $batch.Count) { $created[$i] } else { $null }
                 $failure = if ($entry) { $entry.'@Core.DataModificationException' } else { $null }
-                if ($failure) {
+                $recovered = if ($failure -and $failure.info.code -eq 'oathTokenNotUnique') { Find-CreatedToken -Request $request } else { $null }
+                if ($recovered) {
+                    # Only possible if the same request reached Graph twice; the first one created it
+                    Write-Verbose "Token $($request.serialNumber) was reported as a duplicate but didn't exist before this run; treating it as created."
+                    Write-AddedToken -Request $request
+                    $successCount++
+                    $results.Add($recovered)
+                }
+                elseif ($failure) {
                     $code = $failure.info.code
                     $reason = if ($code -eq 'oathTokenNotUnique') {
                         "A token with this serial number or secret key already exists. Serial numbers and secret keys must be unique in the tenant."
