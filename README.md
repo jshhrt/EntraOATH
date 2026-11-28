@@ -4,6 +4,18 @@ A PowerShell module for managing hardware OATH tokens in Microsoft Entra ID (for
 
 [Manage OATH Tokens in Entra](https://learn.microsoft.com/en-us/entra/identity/authentication/how-to-mfa-manage-oath-tokens#scenario-admin-creates-token-that-users-self-assign-and-activate)
 
+> [!WARNING]
+> **Version 0.7.0 contains breaking changes.** Read the [0.7.0 changelog](CHANGELOG.md#070---2026-11-28) before upgrading, and check any scripts that use the module.
+>
+> - **User lookup:** users must be given by object ID or user principal name. Display names and email addresses are no longer accepted.
+> - **Removing tokens:** `Remove-OATHToken` refuses tokens that are assigned to a user. Add `-UnassignFirst` to unassign and remove them in one step.
+> - **Activating tokens:** `Set-OATHTokenActive` now assigns an unassigned token to the user and activates it, instead of failing. It still refuses a token assigned to someone else. Its parameter sets have changed.
+> - **Serial numbers:** serial numbers are matched exactly and case-sensitively. A serial that matches more than one token is an error, where earlier versions used the first match.
+> - **Secrets:** hex and text secrets are now always converted to Base32. Earlier versions stored some of these secrets unconverted, which is the wrong secret. Tokens added that way won't accept codes from the physical token. Re-add them with 0.7.0.
+> - **Permissions:** assigning and activating tokens needs `UserAuthenticationMethod.ReadWrite.All` (or `UserAuthMethod-HardwareOATH.ReadWrite.All`) and `User.Read.All`. See [Required permissions](#required-permissions).
+>
+> To stay on the previous version: `Install-Module OATHTokens -RequiredVersion 0.6.1`
+
 ## Overview
 
 The module manages OATH-TOTP hardware tokens (such as YubiKeys) in Microsoft Entra ID. You can use the individual cmdlets in scripts, or the interactive menu.

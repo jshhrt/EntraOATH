@@ -7,7 +7,8 @@ All notable changes to the OATH Tokens module will be documented in this file.
 - `Remove-OATHToken` refuses assigned tokens (Entra can't delete them). Use the new `-UnassignFirst` switch to unassign and remove in one step.
 - `Set-OATHTokenActive` has two parameter sets (code or secret) with `-TokenId` or `-SerialNumber`, and assigns unassigned tokens instead of failing.
 - Serial numbers are matched exactly and case-sensitively, as Entra does. Lookups that matched several tokens now fail instead of using the first match.
-- Hex and text secrets made only of Base32 characters are now converted. Earlier versions passed them through unchanged and stored the wrong secret.
+- Hex and text secrets made only of Base32 characters are now converted. Earlier versions passed them through unchanged and stored the wrong secret. Tokens added that way don't accept codes from the physical token; re-add them with 0.7.0.
+- Assigning, activating, deactivating and unassigning need `UserAuthenticationMethod.ReadWrite.All` (or `UserAuthMethod-HardwareOATH.ReadWrite.All`), and user lookups need `User.Read.All`. Earlier versions only documented `Policy.ReadWrite.AuthenticationMethod` and `Directory.Read.All`.
 
 ### Added
 - `Disable-OATHToken` deactivates a token without unassigning it.
