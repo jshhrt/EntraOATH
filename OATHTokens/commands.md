@@ -210,13 +210,27 @@ Set-OATHTokenActive
   -Secret <String> 
   [-SecretFormat <String>] 
   [<CommonParameters>]
+
+Set-OATHTokenActive 
+  -SerialNumber <String> 
+  -UserId <String> 
+  -VerificationCode <String> 
+  [<CommonParameters>]
+
+Set-OATHTokenActive 
+  -SerialNumber <String> 
+  -UserId <String> 
+  -Secret <String> 
+  [-SecretFormat <String>] 
+  [<CommonParameters>]
 ```
 
 #### Parameters
 
 | Parameter | Type | Description | Required | Default |
 |-----------|------|-------------|----------|---------|
-| TokenId | String | ID of the token to activate | Yes | |
+| TokenId | String | ID of the token to activate | Yes (or SerialNumber) | |
+| SerialNumber | String | Serial number of the token to activate. If several tokens share it, the one assigned to UserId is used | Yes (or TokenId) | |
 | UserId | String | ID, UPN, or display name of the user | Yes | |
 | VerificationCode | String | Current verification code from the token | Yes (or Secret) | |
 | Secret | String | Secret key to auto-generate the verification code | Yes (or VerificationCode) | |
@@ -233,6 +247,9 @@ Set-OATHTokenActive -TokenId "00000000-0000-0000-0000-000000000000" -UserId "use
 
 # Activate a token using a hexadecimal secret
 Set-OATHTokenActive -TokenId "00000000-0000-0000-0000-000000000000" -UserId "user@example.com" -Secret "3a085cfcd4618c61dc235c300d7a70c4" -SecretFormat Hex
+
+# Activate a token by serial number instead of token ID
+Set-OATHTokenActive -SerialNumber "12345678" -UserId "user@example.com" -VerificationCode "123456"
 ```
 
 ## Import/Export Commands

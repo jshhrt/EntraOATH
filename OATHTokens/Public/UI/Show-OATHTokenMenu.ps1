@@ -57,6 +57,41 @@ function Show-OATHTokenMenu {
         if ($script:skipProcessing) {
             return $null
         }
+        # Prompt for a token ID or serial number and return parameters to splat into
+        # Set-OATHTokenUser / Set-OATHTokenActive. Returns $null if nothing was entered.
+        function Read-TokenIdentifier {
+            param([string]$Prompt = "Enter token ID or serial number")
+
+            $tokenInput = "$(Read-Host $Prompt)".Trim()
+            if (-not $tokenInput) {
+                Write-Host "No token ID or serial number entered." -ForegroundColor $errorColor
+                return $null
+            }
+
+            # Treat input as a token ID only if it's a GUID - serial numbers can contain hyphens
+            if (Test-OATHTokenId -TokenId $tokenInput -WarningAction SilentlyContinue) {
+                return @{ TokenId = $tokenInput }
+            }
+            return @{ SerialNumber = $tokenInput }
+        }
+
+        # Show the outcome of Set-OATHTokenActive, which always returns a result object
+        # (Success = $false on failure), so the object itself can't be tested for truth
+        function Write-ActivationResult {
+            param($Result, [string]$SuccessMessage)
+
+            if ($Result -and $Result.Success) {
+                if ($Result.AlreadyActivated) {
+                    Write-Host "Token was already activated." -ForegroundColor $promptColor
+                } else {
+                    Write-Host $SuccessMessage -ForegroundColor $successColor
+                }
+            } else {
+                $reason = if ($Result -and $Result.Reason) { ": $($Result.Reason)" } else { "." }
+                Write-Host "Failed to activate token$reason" -ForegroundColor $errorColor
+            }
+        }
+
         # Main menu function
         function Show-MainMenu {
             Clear-Host
@@ -233,23 +268,18 @@ function Show-OATHTokenMenu {
                 }
                 "2" {
                     # Assign existing token to user
-                    $tokenInput = Read-Host "Enter token ID or serial number"
-                    $userId = Read-Host "Enter user ID or UPN"
+                    $tokenParam = Read-TokenIdentifier
+                    if ($tokenParam) {
+                        $userId = Read-Host "Enter user ID or UPN"
 
-                    # Treat input as a token ID only if it's a GUID - serial numbers can contain hyphens
-                    $tokenParam = if (Test-OATHTokenId -TokenId $tokenInput -WarningAction SilentlyContinue) {
-                        @{ TokenId = $tokenInput }
-                    } else {
-                        @{ SerialNumber = $tokenInput }
-                    }
+                        Write-Host "Assigning token to user..." -ForegroundColor $headerColor
+                        $result = Set-OATHTokenUser @tokenParam -UserId $userId
 
-                    Write-Host "Assigning token to user..." -ForegroundColor $headerColor
-                    $result = Set-OATHTokenUser @tokenParam -UserId $userId
-                    
-                    if ($result) {
-                        Write-Host "Token assigned successfully." -ForegroundColor $successColor
-                    } else {
-                        Write-Host "Failed to assign token." -ForegroundColor $errorColor
+                        if ($result) {
+                            Write-Host "Token assigned successfully." -ForegroundColor $successColor
+                        } else {
+                            Write-Host "Failed to assign token." -ForegroundColor $errorColor
+                        }
                     }
                     
                     Write-Host "Press any key to continue..." -ForegroundColor $promptColor
@@ -258,17 +288,19 @@ function Show-OATHTokenMenu {
                 }
                 "3" {
                     # Activate token with verification code
-                    $tokenId = Read-Host "Enter token ID"
-                    $userId = Read-Host "Enter user ID or UPN"
-                    $verificationCode = Read-Host "Enter verification code"
-                    
-                    Write-Host "Activating token..." -ForegroundColor $headerColor
-                    $result = Set-OATHTokenActive -TokenId $tokenId -UserId $userId -VerificationCode $verificationCode
-                    
-                    if ($result) {
-                        Write-Host "Token activated successfully." -ForegroundColor $successColor
-                    } else {
-                        Write-Host "Failed to activate token." -ForegroundColor $errorColor
+                    $tokenParam = Read-TokenIdentifier
+                    if ($tokenParam) {
+                        $userId = Read-Host "Enter user ID or UPN"
+                        $verificationCode = Read-Host "Enter verification code"
+
+                        Write-Host "Activating token..." -ForegroundColor $headerColor
+                        try {
+                            $result = Set-OATHTokenActive @tokenParam -UserId $userId -VerificationCode $verificationCode
+                            Write-ActivationResult -Result $result -SuccessMessage "Token activated successfully."
+                        } catch {
+                            # Errors thrown before activation starts (e.g. user not found, invalid code)
+                            Write-Host "Failed to activate token: $_" -ForegroundColor $errorColor
+                        }
                     }
                     
                     Write-Host "Press any key to continue..." -ForegroundColor $promptColor
@@ -310,22 +342,24 @@ function Show-OATHTokenMenu {
                 }
                 "5" {
                     # Activate token with TOTP
-                    $tokenId = Read-Host "Enter token ID"
-                    $userId = Read-Host "Enter user ID or UPN"
-                    $secret = Read-Host "Enter token secret"
-                    $secretFormat = Read-Host "Enter secret format (Base32, Hex, Text) or leave blank for Base32"
-                    
-                    if ([string]::IsNullOrWhiteSpace($secretFormat)) {
-                        $secretFormat = "Base32"
-                    }
-                    
-                    Write-Host "Activating token with generated TOTP code..." -ForegroundColor $headerColor
-                    $result = Set-OATHTokenActive -TokenId $tokenId -UserId $userId -Secret $secret -SecretFormat $secretFormat
-                    
-                    if ($result) {
-                        Write-Host "Token activated successfully with generated TOTP code." -ForegroundColor $successColor
-                    } else {
-                        Write-Host "Failed to activate token with TOTP." -ForegroundColor $errorColor
+                    $tokenParam = Read-TokenIdentifier
+                    if ($tokenParam) {
+                        $userId = Read-Host "Enter user ID or UPN"
+                        $secret = Read-Host "Enter token secret"
+                        $secretFormat = Read-Host "Enter secret format (Base32, Hex, Text) or leave blank for Base32"
+
+                        if ([string]::IsNullOrWhiteSpace($secretFormat)) {
+                            $secretFormat = "Base32"
+                        }
+
+                        Write-Host "Activating token with generated TOTP code..." -ForegroundColor $headerColor
+                        try {
+                            $result = Set-OATHTokenActive @tokenParam -UserId $userId -Secret $secret -SecretFormat $secretFormat
+                            Write-ActivationResult -Result $result -SuccessMessage "Token activated successfully with generated TOTP code."
+                        } catch {
+                            # Errors thrown before activation starts (e.g. user not found, bad secret)
+                            Write-Host "Failed to activate token: $_" -ForegroundColor $errorColor
+                        }
                     }
                     
                     Write-Host "Press any key to continue..." -ForegroundColor $promptColor
@@ -421,22 +455,16 @@ function Show-OATHTokenMenu {
                 }
                 "3" {
                     # Unassign token
-                    $tokenInput = Read-Host "Enter token ID or serial number to unassign"
+                    $tokenParam = Read-TokenIdentifier -Prompt "Enter token ID or serial number to unassign"
+                    if ($tokenParam) {
+                        Write-Host "Unassigning token..." -ForegroundColor $headerColor
+                        $result = Set-OATHTokenUser @tokenParam -Unassign
 
-                    # Treat input as a token ID only if it's a GUID - serial numbers can contain hyphens
-                    $tokenParam = if (Test-OATHTokenId -TokenId $tokenInput -WarningAction SilentlyContinue) {
-                        @{ TokenId = $tokenInput }
-                    } else {
-                        @{ SerialNumber = $tokenInput }
-                    }
-
-                    Write-Host "Unassigning token..." -ForegroundColor $headerColor
-                    $result = Set-OATHTokenUser @tokenParam -Unassign
-                    
-                    if ($result) {
-                        Write-Host "Token unassigned successfully." -ForegroundColor $successColor
-                    } else {
-                        Write-Host "Failed to unassign token." -ForegroundColor $errorColor
+                        if ($result) {
+                            Write-Host "Token unassigned successfully." -ForegroundColor $successColor
+                        } else {
+                            Write-Host "Failed to unassign token." -ForegroundColor $errorColor
+                        }
                     }
                     
                     Write-Host "Press any key to continue..." -ForegroundColor $promptColor

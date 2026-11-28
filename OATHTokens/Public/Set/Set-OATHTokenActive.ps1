@@ -6,6 +6,8 @@
     Activation requires a verification code that matches the expected TOTP code for the token.
 .PARAMETER TokenId
     The ID of the token to activate
+.PARAMETER SerialNumber
+    The serial number of the token to activate. Must match exactly one token.
 .PARAMETER UserId
     The ID or UPN of the user who owns the token
 .PARAMETER VerificationCode
@@ -24,6 +26,10 @@
     Set-OATHTokenActive -TokenId "00000000-0000-0000-0000-000000000000" -UserId "user@contoso.com" -Secret "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
     
     Activates the specified token by automatically generating a TOTP code from the provided secret
+.EXAMPLE
+    Set-OATHTokenActive -SerialNumber "12345678" -UserId "user@contoso.com" -VerificationCode "123456"
+    
+    Activates the token with the given serial number for the user
 .NOTES
     Requires Microsoft.Graph.Authentication module and appropriate permissions:
     - Policy.ReadWrite.AuthenticationMethod
@@ -34,20 +40,28 @@ function Set-OATHTokenActive {
     [CmdletBinding(DefaultParameterSetName = 'ManualCode', SupportsShouldProcess = $true)]
     [OutputType([PSCustomObject])]
     param(
-        [Parameter(Mandatory = $true, Position = 0, ValueFromPipelineByPropertyName = $true)]
+        [Parameter(ParameterSetName = 'ManualCode', Mandatory = $true, Position = 0, ValueFromPipelineByPropertyName = $true)]
+        [Parameter(ParameterSetName = 'AutoCode', Mandatory = $true, Position = 0, ValueFromPipelineByPropertyName = $true)]
         [Alias('Id')]
         [string]$TokenId,
+        
+        [Parameter(ParameterSetName = 'ManualCodeBySerial', Mandatory = $true)]
+        [Parameter(ParameterSetName = 'AutoCodeBySerial', Mandatory = $true)]
+        [string]$SerialNumber,
         
         [Parameter(Mandatory = $true, Position = 1)]
         [string]$UserId,
         
         [Parameter(ParameterSetName = 'ManualCode', Mandatory = $true, Position = 2)]
+        [Parameter(ParameterSetName = 'ManualCodeBySerial', Mandatory = $true, Position = 2)]
         [string]$VerificationCode,
         
         [Parameter(ParameterSetName = 'AutoCode', Mandatory = $true)]
+        [Parameter(ParameterSetName = 'AutoCodeBySerial', Mandatory = $true)]
         [string]$Secret,
         
         [Parameter(ParameterSetName = 'AutoCode')]
+        [Parameter(ParameterSetName = 'AutoCodeBySerial')]
         [ValidateSet('Base32', 'Hex', 'Text')]
         [string]$SecretFormat = 'Base32',
         
@@ -67,7 +81,7 @@ function Set-OATHTokenActive {
         }
         
         # Convert the verification code
-        if ($PSCmdlet.ParameterSetName -eq 'AutoCode') {
+        if ($PSCmdlet.ParameterSetName -like 'AutoCode*') {
             # Try to resolve the user first to make sure they exist
             $resolvedUser = Get-MgUserByIdentifier -Identifier $UserId
             if (-not $resolvedUser) {
@@ -139,16 +153,49 @@ function Set-OATHTokenActive {
             }
         }
 
+        # Reset per pipeline item so the catch block never reports a previous item's token
+        $token = $null
+
         try {
-            # Validate token ID format
-            if (-not (Test-OATHTokenId -TokenId $TokenId)) {
-                throw "Invalid token ID format: $TokenId"
+            if ($PSCmdlet.ParameterSetName -like '*BySerial') {
+                $SerialNumber = $SerialNumber.Trim()
+
+                # Filter locally rather than using Get-OATHToken -SerialNumber, which treats
+                # * and ? as wildcards. Get-OATHToken pages through every token either way.
+                $matchingTokens = @(Get-OATHToken -ErrorAction Stop | Where-Object { $_.SerialNumber -eq $SerialNumber })
+
+                # If several tokens share the serial, prefer the one already assigned to
+                # this user ($UserId was resolved to an object ID in the begin block)
+                if ($matchingTokens.Count -gt 1) {
+                    $assignedToUser = @($matchingTokens | Where-Object { $_.AssignedToId -eq $UserId })
+                    if ($assignedToUser.Count -eq 1) {
+                        $matchingTokens = $assignedToUser
+                    }
+                }
+
+                if ($matchingTokens.Count -eq 0) {
+                    throw "No token found with serial number: $SerialNumber"
+                }
+                if ($matchingTokens.Count -gt 1) {
+                    $ids = ($matchingTokens.Id) -join ', '
+                    throw "Multiple tokens found with serial number $SerialNumber ($ids). Use -TokenId instead."
+                }
+
+                # Reuse the token we already have instead of fetching it again by ID
+                $token = $matchingTokens[0]
+                $TokenId = $token.Id
             }
-            
-            # Check if the token exists and is assigned to the specified user
-            $token = Get-OATHToken -TokenId $TokenId -ErrorAction Stop
-            if (-not $token) {
-                throw "Token not found with ID: $TokenId"
+            else {
+                # Validate token ID format
+                if (-not (Test-OATHTokenId -TokenId $TokenId)) {
+                    throw "Invalid token ID format: $TokenId"
+                }
+
+                # Check if the token exists
+                $token = Get-OATHToken -TokenId $TokenId -ErrorAction Stop
+                if (-not $token) {
+                    throw "Token not found with ID: $TokenId"
+                }
             }
             
             # Verify the token is assigned to the correct user
@@ -223,7 +270,7 @@ function Set-OATHTokenActive {
                 Success = $false
                 Reason = $_.ToString()
                 TokenId = $TokenId
-                SerialNumber = $token.SerialNumber
+                SerialNumber = if ($token) { $token.SerialNumber } else { $SerialNumber }
                 UserId = $UserId
                 Status = $token.Status
             }
