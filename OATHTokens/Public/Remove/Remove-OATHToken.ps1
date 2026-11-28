@@ -109,7 +109,8 @@ function Remove-OATHToken {
                 Invoke-MgGraphWithErrorHandling -Method DELETE -Uri $deviceUri | Out-Null
             }
             catch {
-                throw "Failed to remove token $displayName$serialDisplay`: $(Get-OATHGraphErrorMessage -ErrorRecord $_)"
+                $state = if ($isAssigned) { " It was already unassigned from $($token.AssignedToName) and is now an available token; run Remove-OATHToken again to delete it." } else { "" }
+                throw "Failed to remove token $displayName$serialDisplay`: $(Get-OATHGraphErrorMessage -ErrorRecord $_)$state"
             }
 
             Write-Host "Successfully removed token: $displayName$serialDisplay" -ForegroundColor Green

@@ -1,3 +1,9 @@
+# Pause until a key is pressed (module-level so tests can mock it)
+function Wait-OATHMenuKey {
+    Write-Host "Press any key to continue..." -ForegroundColor Yellow
+    [void][System.Console]::ReadKey($true)
+}
+
 <#
 .SYNOPSIS
     Displays the main OATH token management menu
@@ -22,12 +28,6 @@
     - UserAuthenticationMethod.ReadWrite.All (assigning and activating)
     - User.Read.All (user lookup)
 #>
-
-# Pause until a key is pressed (module-level so tests can mock it)
-function Wait-OATHMenuKey {
-    Write-Host "Press any key to continue..." -ForegroundColor Yellow
-    [void][System.Console]::ReadKey($true)
-}
 
 function Show-OATHTokenMenu {
     [CmdletBinding()]

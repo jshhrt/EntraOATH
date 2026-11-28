@@ -12,7 +12,11 @@
 .PARAMETER Format
     The format of the input data. Options are JSON, CSV
 .PARAMETER SchemaType
-    The schema type of the input data. Options are Inventory, UserAssignments, Mixed
+    Which lists to read from JSON (or InputObject) data:
+    - Mixed (default): the 'inventory' tokens, with any assignTo, and the 'assignments' list
+    - Inventory: only the 'inventory' tokens; the 'assignments' list is ignored
+    - UserAssignments: only the 'assignments' list, for tokens that already exist. If the data has an
+      'assignments' list, its 'inventory' tokens are not added.
 .PARAMETER AssignToUsers
     When specified as $false, skips user assignment even if tokens have assignTo properties.
     Defaults to $true to process user assignments automatically. Tokens that also have
@@ -204,7 +208,9 @@ function Import-OATHToken {
                 $tokens.Add($token)
             }
 
-            return $tokens
+            # The comma stops PowerShell unrolling a one-token list into the bare hashtable, whose
+            # .Count is its number of keys
+            return ,$tokens.ToArray()
         }
 
         # Validates the shape of JSON (or InputObject) data: an 'inventory' and/or 'assignments' list
@@ -309,11 +315,12 @@ function Import-OATHToken {
                     if ($addedToken.assignedTo.id -eq $userId -or $addedToken.status -eq 'assigned') {
                         $assigned++
                     }
-                    elseif (Set-OATHTokenUser -TokenId $addedToken.id -UserId $userId -Force -ErrorAction SilentlyContinue) {
+                    elseif (Set-OATHTokenUser -TokenId $addedToken.id -UserId $userId -Force -ErrorAction SilentlyContinue -ErrorVariable assignError) {
                         $assigned++
                     }
                     else {
-                        Write-Warning "Token $($token.serialNumber) was added but could not be assigned to $userId."
+                        $why = if ($assignError) { ": $($assignError[-1])" } else { "." }
+                        Write-Warning "Token $($token.serialNumber) was added but could not be assigned to $userId$why"
                     }
                 }
 
@@ -347,11 +354,12 @@ function Import-OATHToken {
                 if (-not $PSCmdlet.ShouldProcess($assignment.tokenId, "Assign to user $($assignment.userId)")) {
                     continue
                 }
-                if (Set-OATHTokenUser -TokenId $assignment.tokenId -UserId $assignment.userId -Force -ErrorAction SilentlyContinue) {
+                if (Set-OATHTokenUser -TokenId $assignment.tokenId -UserId $assignment.userId -Force -ErrorAction SilentlyContinue -ErrorVariable assignError) {
                     $done++
                 }
-                else {
-                    Write-Warning "Could not assign token $($assignment.tokenId) to $($assignment.userId)."
+                elseif (-not $WhatIfPreference) {
+                    $why = if ($assignError) { ": $($assignError[-1])" } else { "." }
+                    Write-Warning "Could not assign token $($assignment.tokenId) to $($assignment.userId)$why"
                     $failed++
                 }
             }

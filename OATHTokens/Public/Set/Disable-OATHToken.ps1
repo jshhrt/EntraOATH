@@ -23,7 +23,7 @@
 
     Deactivates the token, leaving it assigned to its user
 .EXAMPLE
-    Get-OATHToken -UserId user@contoso.com -ActivatedOnly | Disable-OATHToken -Force
+    Get-OATHToken -UserId user@contoso.com | Where-Object Status -eq 'activated' | Disable-OATHToken -Force
 
     Deactivates all of a user's activated tokens without prompting
 .NOTES

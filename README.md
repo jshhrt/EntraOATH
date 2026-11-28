@@ -339,7 +339,10 @@ Remove-OATHToken -SerialNumber "12345678" -UnassignFirst
 # Import tokens from JSON
 Import-OATHToken -FilePath "tokens.json" -Format JSON
 
-# Import tokens and assign to users
+# Import tokens and assign them to users (the default Mixed schema reads both 'inventory' and 'assignments')
+Import-OATHToken -FilePath "tokens_users.json" -Format JSON
+
+# Only assign existing tokens from the file's 'assignments' list; its 'inventory' tokens are not added
 Import-OATHToken -FilePath "tokens_users.json" -Format JSON -SchemaType UserAssignments
 
 # Import tokens from objects (an inventory object, or an array of tokens)

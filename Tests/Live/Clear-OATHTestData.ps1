@@ -2,7 +2,7 @@
 .SYNOPSIS
     Removes every test token (manufacturer "OATHTest" or serial starting "ZZT-") from the connected tenant, unassigning first.
 #>
-[CmdletBinding()]
+[CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [string]$Manufacturer = 'OATHTest',
     [string]$SerialPrefix = 'ZZT-'
@@ -28,6 +28,7 @@ $tokens = @($tokens.Values)
 
 $removed = 0
 foreach ($token in $tokens) {
+    if (-not $PSCmdlet.ShouldProcess("Test token $($token.serialNumber) ($($token.id))", 'Unassign and delete')) { continue }
     try {
         if ($token.assignedTo.id) {
             Invoke-MgGraphRequest -Method DELETE -Uri "https://graph.microsoft.com/beta/users/$($token.assignedTo.id)/authentication/hardwareOathMethods/$($token.id)" | Out-Null

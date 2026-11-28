@@ -320,7 +320,7 @@ Import-OATHToken -InputObject <Object> [-SchemaType <String>] [-AssignToUsers <B
 | FilePath | String | Path to the import file | Yes (or InputObject) | |
 | InputObject | Object | An object shaped like the JSON file (inventory/assignments), or an array of tokens | Yes (or FilePath) | |
 | Format | String | Format of the file (JSON, CSV) | No | From the file extension |
-| SchemaType | String | Schema type for import (Inventory, UserAssignments, Mixed) | No | Mixed |
+| SchemaType | String | Which lists to read. Mixed: 'inventory' (with any assignTo) and 'assignments'. Inventory: only 'inventory', without its 'assignments'. UserAssignments: only 'assignments' for existing tokens, so 'inventory' is skipped when an 'assignments' list is present. | No | Mixed |
 | AssignToUsers | Boolean | Assign tokens to users during import; pass $false to skip | No | $true |
 | Delimiter | String | Delimiter for CSV files | No | , |
 | Force | Switch | Skip confirmation prompts | No | False |
@@ -335,6 +335,9 @@ Import-OATHToken -FilePath "tokens.json"
 Import-OATHToken -FilePath "tokens.csv" -Format CSV
 
 # Import tokens and assignments from a JSON file
+Import-OATHToken -FilePath "tokens_users.json"
+
+# Only assign existing tokens from the file's 'assignments' list
 Import-OATHToken -FilePath "tokens_users.json" -SchemaType UserAssignments
 
 # Import tokens but skip the user assignments in the file

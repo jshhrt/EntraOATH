@@ -37,6 +37,15 @@ try {
 }
 catch {
     if ($_.CategoryInfo.Category -eq 'ObjectNotFound' -or "$_" -match 'No match was found') {
+        # PowerShellGet reports "No match was found" when the repository can't be reached, too.
+        # Make sure the repository answers for a module that is certainly there before treating
+        # the module as unpublished.
+        try {
+            $null = Find-Module -Name 'PowerShellGet' -Repository $Repository -ErrorAction Stop
+        }
+        catch {
+            throw "Couldn't query $Repository (it didn't return PowerShellGet either): $_"
+        }
         $publishedVersion = $null
     }
     else {

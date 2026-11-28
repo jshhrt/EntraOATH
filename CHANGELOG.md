@@ -33,7 +33,9 @@ All notable changes to the OATH Tokens module will be documented in this file.
 - `-Force` no longer overrides `-WhatIf` in `Set-OATHTokenUser`, `Import-OATHToken`, `Remove-OATHToken` and `Disable-OATHToken`.
 - Exporting tokens and importing them again (with a secretKey column added) restores their assignments, using the exported user ID. If that user isn't found, the token is added unassigned and a warning is shown.
 - `Get-OATHToken -SerialNumber` with an empty or whitespace-only value is an error. It no longer matches nothing silently, so it can't be mistaken for a filter.
-- The publish workflow skips versions that are already on the PowerShell Gallery instead of failing.
+- The publish workflow skips versions that are already on the PowerShell Gallery instead of failing. If the Gallery can't be reached, the workflow fails instead of publishing.
+- Import warnings now say why an assignment failed, and the confirmation counts a single token as one token.
+- `Remove-OATHToken -UnassignFirst` says when the token was unassigned but not deleted.
 
 ## [0.5.0] - 2025-03-25
 ### Changed
