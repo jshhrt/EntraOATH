@@ -3,7 +3,7 @@
     RootModule = 'OATHTokens.psm1'
 
     # Version number of this module.
-    ModuleVersion = '0.6.1'
+    ModuleVersion = '0.7.0'
 
     # ID used to uniquely identify this module
     GUID = '21b43a58-8d4f-4d60-9745-f993fb61efc4'
@@ -38,6 +38,7 @@
         'Remove-OATHToken',
         'Set-OATHTokenUser',
         'Set-OATHTokenActive',
+        'Disable-OATHToken',
         'Import-OATHToken',
         'Export-OATHToken',
         'New-OATHTokenSerial',
@@ -71,7 +72,7 @@
             ProjectUri = 'https://github.com/uniQuk/EntraOATH'
 
             # ReleaseNotes of this module
-            ReleaseNotes = 'Menu assign and unassign options accept a serial number as well as a token ID (thanks adriandeller, #4). Token lookups now follow Graph pagination so large tenants return all tokens. Fix filters that match nothing returning an empty token object (thanks GGeneralServices, #3).'
+            ReleaseNotes = 'Breaking: user lookup accepts only object ID or UPN; Remove-OATHToken refuses assigned tokens unless -UnassignFirst. New Disable-OATHToken; Set-OATHTokenActive assigns and activates in one call and supports 60-second and SHA256 tokens; exact, case-sensitive serial matching with server-side filtering; bulk token creation; failedActivation status. Fixes: failed assignments reported as success, wrong Base32 conversion of hex/text secrets, secrets in verbose output, documented permissions.'
         }
     }
 }

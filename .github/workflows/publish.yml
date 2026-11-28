@@ -6,6 +6,7 @@ on:
     paths:
       - 'OATHTokens/**'
       - 'psgallery.json'
+      - 'Tests/Unit/**'
   workflow_dispatch:
 
 jobs:
@@ -132,8 +133,34 @@ jobs:
           # Check if module manifest is valid
           Test-ModuleManifest -Path "$modulePath/$moduleName.psd1" -Verbose
 
-      - name: Publish to PowerShell Gallery
+      - name: Run unit tests
+        shell: pwsh
+        run: |
+          Set-PSRepository PSGallery -InstallationPolicy Trusted
+          Install-Module Pester -MinimumVersion 5.5.0 -Force -ErrorAction Stop
+          $config = New-PesterConfiguration
+          $config.Run.Path = './Tests/Unit'
+          $config.Run.Exit = $true
+          $config.Output.Verbosity = 'Detailed'
+          Invoke-Pester -Configuration $config
+
+      - name: Check whether this version is already published
+        id: check-published
         if: steps.check-config.outputs.should_publish == 'true'
+        shell: pwsh
+        run: |
+          $moduleName = "${{ steps.check-config.outputs.module_name }}"
+          $version = "${{ steps.check-config.outputs.config_version }}"
+          $existing = Find-Module -Name $moduleName -RequiredVersion $version -Repository PSGallery -ErrorAction SilentlyContinue
+          if ($existing) {
+            Write-Host "$moduleName $version is already on the PowerShell Gallery. Skipping publish; bump the version to release."
+            echo "already_published=true" >> $env:GITHUB_OUTPUT
+          } else {
+            echo "already_published=false" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: Publish to PowerShell Gallery
+        if: steps.check-config.outputs.should_publish == 'true' && steps.check-published.outputs.already_published == 'false'
         shell: pwsh
         env:
           PSGALLERY_API_KEY: ${{ secrets.PSGALLERY_API_KEY }}
@@ -153,14 +180,6 @@ jobs:
           try {
             Publish-Module -Path "${{ steps.check-config.outputs.module_path }}" -NuGetApiKey $env:PSGALLERY_API_KEY -Verbose
             Write-Host "Module published successfully!" -ForegroundColor Green
-            
-            # After successful publishing, update the JSON file to turn off publishing flag
-            $configPath = "./psgallery.json"
-            $config = Get-Content -Path $configPath | ConvertFrom-Json
-            $config.publishSettings.publishThisVersion = $false
-            $config | ConvertTo-Json -Depth 10 | Set-Content -Path $configPath
-            
-            Write-Host "Updated psgallery.json to turn off publishing flag"
           } catch {
             Write-Error "Failed to publish module: $_"
             exit 1 }
