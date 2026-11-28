@@ -443,9 +443,9 @@ The module is published to the PowerShell Gallery by a GitHub Actions workflow, 
 
 To publish a new version:
 
-1. Update the version and release notes in `psgallery.json` and `OATHTokens.psd1`, and keep `publishThisVersion` set to `true`.
-2. Push to `main`. The workflow runs when files under `OATHTokens/`, `Tests/Unit/` or `psgallery.json` change.
-3. The workflow lints the module with PSScriptAnalyzer, imports it, runs the unit tests, and publishes it. If that version is already on the PowerShell Gallery, it skips publishing instead of failing, so bump the version for every release.
+1. Set the same new version in `OATHTokens.psd1` (`ModuleVersion`) and `psgallery.json` (`version`), update the release notes, and keep `publishThisVersion` set to `true`.
+2. Push or merge to `main`.
+3. The workflow lints the module, runs the unit tests, and then publishes, but only if the manifest version is newer than the version on the PowerShell Gallery. Pushes that don't bump the version run the tests and skip publishing. A mismatch between the two files fails the run.
 
 ### Tests
 

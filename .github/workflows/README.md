@@ -1,74 +1,53 @@
 # GitHub Actions Workflow for OATHTokens Module
 
-This directory contains the GitHub Actions workflows for automating the OATHTokens module deployment to the PowerShell Gallery.
+`publish.yml` lints and tests the module, and publishes it to the PowerShell Gallery when the version has been bumped.
 
-## Publish Workflow
+## How it works
 
-The `publish.yml` workflow automates the process of publishing the PowerShell module to the PowerShell Gallery using a simple configuration approach.
+The workflow runs on pushes to `main` and on pull requests to `main` that change `OATHTokens/`, `Tests/Unit/`, `psgallery.json`, or the workflow and its scripts. It can also be run by hand (`workflow_dispatch`).
 
-### How it works
+It has three jobs:
 
-1. **Configuration File**: The workflow uses `/psgallery.json` to control publishing:
-   - `version`: The version to publish
-   - `publishThisVersion`: Boolean flag to control whether to publish
-   - `releaseNotes`: Notes for the new release
+1. **Lint and test**: PSScriptAnalyzer (errors fail the build), module import, `Test-ModuleManifest`, and the Pester unit tests in `Tests/Unit`.
+2. **Check whether the version was bumped**: runs `.github/scripts/Test-PublishNeeded.ps1`, which compares `ModuleVersion` in `OATHTokens/OATHTokens.psd1` with the latest version on the PowerShell Gallery.
+3. **Publish**: runs only on `main` (never for pull requests), only after the tests pass, and only when the version check says to publish.
 
-2. **Triggers**:
-   - The workflow is triggered on pushes to the `main` branch
-   - Changes to the module files or the configuration file will trigger the workflow
+The version check decides:
 
-3. **Version Management**:
-   - The workflow will update the module manifest to match the version in the configuration file
-   - This happens only when `publishThisVersion` is set to `true`
+| Situation | Result |
+|---|---|
+| Manifest version is newer than the Gallery (or the module isn't published yet), and `publishThisVersion` is `true` | Publish |
+| Manifest version equals the Gallery version | Publish job is skipped; the run succeeds |
+| `publishThisVersion` is `false` | Publish job is skipped; the run succeeds |
+| `psgallery.json` `version` doesn't match the manifest | Run fails: update both |
+| Manifest version is lower than the Gallery version | Run fails |
+| The Gallery can't be queried | Run fails, rather than guessing |
 
-4. **Publishing Control**:
-   - Set `publishThisVersion` to `true` to publish a new version
-   - After successful publishing, the workflow automatically sets this flag back to `false`
+So pushing changes without bumping the version is fine: the tests run and nothing is published.
 
-### Required Secrets
+You can run the check locally from the repository root:
 
-For this workflow to function properly, you need to configure the following secret in your GitHub repository:
+```powershell
+./.github/scripts/Test-PublishNeeded.ps1
+```
 
-- `PSGALLERY_API_KEY`: Your PowerShell Gallery API key
+## Publishing a new version
 
-## Setup Instructions
+1. Set the new version in both `OATHTokens/OATHTokens.psd1` (`ModuleVersion`, and `ReleaseNotes`) and `psgallery.json` (`version`, `releaseNotes`). Keep `publishThisVersion` set to `true`. Update the version in the `OATHTokens.psm1` header and add a `CHANGELOG.md` entry.
+2. Merge or push to `main`.
+3. The workflow tests the module and publishes the new version.
 
-### 1. Create a PowerShell Gallery API Key
+To hold back a release while still bumping the version, set `publishThisVersion` to `false`.
 
-1. Log in to your [PowerShell Gallery account](https://www.powershellgallery.com/)
-2. Go to your account settings
-3. Generate a new API key with publishing rights
-4. Copy the key (you won't be able to see it again)
+## Required secret
 
-### 2. Add the API Key to GitHub Secrets
+- `PSGALLERY_API_KEY`: a PowerShell Gallery API key with permission to push OATHTokens.
 
-1. Go to your GitHub repository
-2. Navigate to Settings > Secrets and Variables > Actions
-3. Click "New repository secret"
-4. Name: `PSGALLERY_API_KEY`
-5. Value: Paste your API key
-6. Click "Add secret"
-
-### 3. Publishing a New Version
-
-To publish a new version to PowerShell Gallery:
-
-1. Update the module code with your changes
-2. Update `psgallery.json`:
-   - Set `version` to the new version number
-   - Set `publishThisVersion` to `true`
-   - Update `releaseNotes` with information about the new version
-3. Commit and push these changes to the main branch
-4. The workflow will automatically:
-   - Update the module manifest and PSM1 file with the new version
-   - Publish to PowerShell Gallery
-   - Set `publishThisVersion` back to `false`
+To add it: on the PowerShell Gallery, create an API key under your account settings. In the GitHub repository, go to Settings > Secrets and variables > Actions > New repository secret, name it `PSGALLERY_API_KEY`, and paste the key.
 
 ## Troubleshooting
 
-If the workflow fails, check:
-
-1. **Secrets**: Ensure the `PSGALLERY_API_KEY` is properly configured
-2. **Configuration File**: Verify the JSON file is valid and properly formatted
-3. **Version Format**: Make sure versions follow the semantic versioning format (X.Y.Z)
-4. **Workflow Logs**: Review the GitHub Actions logs for detailed error messages
+- **"psgallery.json version (...) doesn't match ... ModuleVersion"**: bump both files to the same version.
+- **"Manifest version ... is lower than the published version"**: the manifest version went backwards; set it above the Gallery version.
+- **"Couldn't query PSGallery"**: the Gallery was unreachable; re-run the workflow.
+- **"PowerShell Gallery API key not found in secrets"**: add the `PSGALLERY_API_KEY` secret.
