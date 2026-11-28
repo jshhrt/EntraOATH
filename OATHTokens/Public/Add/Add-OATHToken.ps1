@@ -2,13 +2,18 @@
 .SYNOPSIS
     Adds OATH hardware tokens to Microsoft Entra ID
 .DESCRIPTION
-    Adds one or more OATH hardware tokens to Microsoft Entra ID via the Microsoft Graph API.
-    Supports different secret formats (Base32, Hex, and Text) and automatically converts
-    them to the required Base32 format.
+    Adds one or more OATH hardware tokens to the Microsoft Entra ID inventory via the Microsoft
+    Graph API. Secrets can be given as Base32, Hex, or Text and are converted to Base32.
+
+    Several tokens are created with Graph's bulk create call, in batches. If a batch is rejected,
+    its tokens are retried one at a time so each failure is reported individually.
 .PARAMETER Tokens
-    An array of token objects to add. Each token must have at least serialNumber and secretKey properties.
+    An array of token objects (hashtables or objects, for example from Import-Csv). Each needs at
+    least serialNumber and secretKey. Optional: manufacturer, model, displayName,
+    timeIntervalInSeconds (30 or 60), hashFunction (hmacsha1 or hmacsha256), secretFormat
+    (base32, hex, text) and assignTo = @{ id = '<user object ID>' }.
 .PARAMETER Token
-    A single token object to add, with serialNumber and secretKey properties.
+    A single token object, with the same properties as -Tokens.
 .PARAMETER SerialNumber
     The serial number of the token to add when using the simplified parameter set.
 .PARAMETER SecretKey
@@ -20,9 +25,15 @@
 .PARAMETER Model
     The model of the token to add. Defaults to "YubiKey".
 .PARAMETER DisplayName
-    A friendly name for the token. If not provided, the serial number will be used.
+    A friendly name for the token. Defaults to "<Manufacturer> <Model> (<SerialNumber>)".
+.PARAMETER TimeIntervalInSeconds
+    The token's code refresh interval: 30 (default) or 60 seconds.
+.PARAMETER HashFunction
+    The token's hash function: hmacsha1 (default) or hmacsha256.
+.PARAMETER UserId
+    Optional object ID or UPN of a user to assign the new token to (simplified parameter set).
 .PARAMETER ApiVersion
-    The Microsoft Graph API version to use. Defaults to 'beta'.
+    The Microsoft Graph API version to use. Defaults to 'beta' (hardware OATH is not in v1.0).
 .EXAMPLE
     $token = @{
         serialNumber = "12345678"
@@ -31,27 +42,25 @@
         model = "YubiKey 5"
     }
     Add-OATHToken -Tokens @($token)
-    
+
     Adds a single token with the specified properties.
 .EXAMPLE
     Add-OATHToken -SerialNumber "12345678" -SecretKey "3a085cfcd4618c61dc235c300d7a70c4" -SecretFormat Hex
-    
-    Adds a token with the specified serial number and secret key in hexadecimal format.
+
+    Adds a token with a hexadecimal secret (stored as Base32 HIEFZ7GUMGGGDXBDLQYA26TQYQ).
 .EXAMPLE
-    $tokens = Import-Csv -Path "tokens.csv" | ForEach-Object {
-        @{
-            serialNumber = $_.SerialNumber
-            secretKey = $_.SecretKey
-            manufacturer = $_.Manufacturer
-            model = $_.Model
-        }
-    }
-    Add-OATHToken -Tokens $tokens
-    
-    Adds multiple tokens from a CSV file.
+    Add-OATHToken -SerialNumber "TK-0001" -SecretKey "JBSWY3DPEHPK3PXP" -TimeIntervalInSeconds 60 -HashFunction hmacsha256
+
+    Adds a 60-second SHA256 token.
+.EXAMPLE
+    Import-Csv -Path "tokens.csv" | Add-OATHToken
+
+    Adds tokens from a CSV file with serialNumber and secretKey columns.
 .NOTES
-    Requires Microsoft.Graph.Authentication module and appropriate permissions:
+    Requires Microsoft.Graph.Authentication and these permissions:
     - Policy.ReadWrite.AuthenticationMethod
+    - UserAuthenticationMethod.ReadWrite.All and User.Read.All (only when assigning while adding)
+    Serial numbers and secret keys must be unique in the tenant. Secrets are write-only; Graph never returns them.
 #>
 
 function Add-OATHToken {
@@ -60,272 +69,306 @@ function Add-OATHToken {
     param(
         [Parameter(ParameterSetName = 'Tokens', Mandatory = $true, Position = 0, ValueFromPipeline = $true)]
         [object[]]$Tokens,
-        
+
         [Parameter(ParameterSetName = 'Token', Mandatory = $true)]
         [object]$Token,
-        
+
         [Parameter(ParameterSetName = 'Simple', Mandatory = $true)]
         [string]$SerialNumber,
-        
+
         [Parameter(ParameterSetName = 'Simple', Mandatory = $true)]
         [string]$SecretKey,
-        
+
         [Parameter(ParameterSetName = 'Simple')]
         [ValidateSet('Base32', 'Hex', 'Text')]
         [string]$SecretFormat = 'Base32',
-        
+
         [Parameter(ParameterSetName = 'Simple')]
         [string]$Manufacturer = 'Yubico',
-        
+
         [Parameter(ParameterSetName = 'Simple')]
         [string]$Model = 'YubiKey',
-        
+
         [Parameter(ParameterSetName = 'Simple')]
         [string]$DisplayName,
-        
+
+        [Parameter(ParameterSetName = 'Simple')]
+        [ValidateSet(30, 60)]
+        [int]$TimeIntervalInSeconds = 30,
+
+        [Parameter(ParameterSetName = 'Simple')]
+        [ValidateSet('hmacsha1', 'hmacsha256')]
+        [string]$HashFunction = 'hmacsha1',
+
         [Parameter(ParameterSetName = 'Simple')]
         [string]$UserId,
-        
+
         [Parameter()]
         [string]$ApiVersion = 'beta'
     )
-    
+
     begin {
-        # Initialize the skip processing flag at the start of each function call
-        $script:skipProcessing = $false
-        
-        # Ensure we're connected to Graph
-        if (-not (Test-MgConnection)) {
-            $script:skipProcessing = $true
-            # Return here only exits the begin block, not the function
-            return
-        }
-        
-        $baseEndpoint = "https://graph.microsoft.com/$ApiVersion/directory/authenticationMethodDevices/hardwareOathDevices"
-        
-        # Create a collection to store tokens to process
-        $tokensToProcess = [System.Collections.Generic.List[object]]::new()
-        
-        # Get existing tokens to check for duplicates
-        try {
-            Write-Verbose "Retrieving existing tokens..."
-            $existingTokens = Invoke-MgGraphPagedRequest -Uri $baseEndpoint
-            Write-Verbose "Found $($existingTokens.Count) existing tokens"
-        }
-        catch {
-            Write-Warning "Failed to retrieve existing tokens: $_"
-            $existingTokens = @()
-        }
-        
-        # Counters for reporting
+        $skipProcessing = -not (Test-MgConnection)
+        if ($skipProcessing) { return }
+
+        $baseEndpoint = Get-OATHDevicesUri -ApiVersion $ApiVersion
+        $inputItems = [System.Collections.Generic.List[object]]::new()
+
         $processedCount = 0
         $successCount = 0
         $skippedCount = 0
         $failedCount = 0
         $results = [System.Collections.Generic.List[object]]::new()
-        
-        # Resolve UserId if provided in Simple parameter set
-        $resolvedUserId = $null
+
+        $simpleAssigneeId = $null
+        $simpleUserError = $null
         if ($PSCmdlet.ParameterSetName -eq 'Simple' -and -not [string]::IsNullOrWhiteSpace($UserId)) {
             try {
-                $user = Get-MgUserByIdentifier -Identifier $UserId
-                if ($user) {
-                    $resolvedUserId = $user.id
-                    Write-Verbose "Resolved user ID $UserId to: $resolvedUserId"
-                } else {
-                    Write-Warning "Could not resolve user: $UserId - Token will be created but not assigned"
+                $simpleAssigneeId = (Get-MgUserByIdentifier -Identifier $UserId -ApiVersion $ApiVersion).id
+                Write-Verbose "Resolved user $UserId to $simpleAssigneeId"
+            }
+            catch {
+                $simpleUserError = "$_"
+            }
+        }
+
+        function ConvertTo-OATHDeviceRequest {
+            # Copies an input token into a new Graph request body without modifying the caller's object
+            param($Item)
+
+            $serial = "$(Get-OATHItemValue $Item 'serialNumber')".Trim()
+            if (-not $serial) { throw "Missing the required 'serialNumber' property." }
+            if ($serial.Length -gt 32) { throw "Serial number '$serial' is $($serial.Length) characters; Entra allows at most 32." }
+
+            $secret = "$(Get-OATHItemValue $Item 'secretKey')" -replace '\s', ''
+            if (-not $secret) { throw "Token $serial is missing the required 'secretKey' property." }
+
+            try {
+                $format = Resolve-OATHSecretFormat -Secret $secret -Format "$(Get-OATHItemValue $Item 'secretFormat')"
+            }
+            catch {
+                throw "Token $serial`: $_"
+            }
+
+            $base32 = ConvertTo-Base32 -InputString $secret -InputFormat $format -ErrorAction Stop
+            if (-not $base32) { throw "Token $serial`: failed to convert the secret key from $format to Base32." }
+            $base32 = $base32.TrimEnd('=')
+            if ($base32.Length -gt 128) { throw "Token $serial`: the Base32 secret key is $($base32.Length) characters; Entra allows at most 128." }
+
+            $interval = Get-OATHItemValue $Item 'timeIntervalInSeconds'
+            $interval = if ($interval) { [int]"$interval" } else { 30 }
+            if ($interval -notin 30, 60) { throw "Token $serial`: timeIntervalInSeconds must be 30 or 60." }
+
+            $hash = "$(Get-OATHItemValue $Item 'hashFunction')"
+            $hash = if ($hash) { $hash.ToLowerInvariant() } else { 'hmacsha1' }
+            if ($hash -notin 'hmacsha1', 'hmacsha256') { throw "Token $serial`: hashFunction must be hmacsha1 or hmacsha256." }
+
+            $manufacturerValue = "$(Get-OATHItemValue $Item 'manufacturer')"
+            if (-not $manufacturerValue) { $manufacturerValue = 'Yubico' }
+            $modelValue = "$(Get-OATHItemValue $Item 'model')"
+            if (-not $modelValue) { $modelValue = 'YubiKey' }
+            $displayNameValue = "$(Get-OATHItemValue $Item 'displayName')"
+            if (-not $displayNameValue) { $displayNameValue = "$manufacturerValue $modelValue ($serial)" }
+
+            $request = [ordered]@{
+                serialNumber          = $serial
+                manufacturer          = $manufacturerValue
+                model                 = $modelValue
+                secretKey             = $base32
+                timeIntervalInSeconds = $interval
+                hashFunction          = $hash
+                displayName           = $displayNameValue
+            }
+
+            $assignTo = Get-OATHItemValue $Item 'assignTo'
+            $assigneeId = Get-OATHItemValue $assignTo 'id'
+            if ($assigneeId -and "$assigneeId" -ne 'null') {
+                $request['assignTo'] = @{ id = "$assigneeId" }
+            }
+
+            return $request
+        }
+
+        function Add-SingleToken {
+            param($Request)
+
+            try {
+                $response = Invoke-MgGraphWithErrorHandling -Method POST -Uri $baseEndpoint -Body $Request
+                Write-Host "Successfully added token with serial number: $($Request.serialNumber)" -ForegroundColor Green
+                if ($Request.Contains('assignTo')) {
+                    Write-Host "  Token was assigned to user: $($Request.assignTo.id)" -ForegroundColor Green
                 }
-            } catch {
-                Write-Warning "Error resolving user $UserId`: $_"
+                return $response
+            }
+            catch {
+                Write-Warning "Failed to add token with serial number $($Request.serialNumber): $(Get-OATHGraphErrorMessage -ErrorRecord $_)"
+                return $null
             }
         }
     }
-    
+
     process {
-        # Skip all processing if the connection check failed
-        if ($script:skipProcessing) {
+        if ($skipProcessing) {
+            return
+        }
+
+        switch ($PSCmdlet.ParameterSetName) {
+            'Token' { $inputItems.Add($Token) }
+            'Simple' {
+                $simple = [ordered]@{
+                    serialNumber          = $SerialNumber
+                    secretKey             = $SecretKey
+                    secretFormat          = $SecretFormat
+                    manufacturer          = $Manufacturer
+                    model                 = $Model
+                    timeIntervalInSeconds = $TimeIntervalInSeconds
+                    hashFunction          = $HashFunction
+                }
+                if ($DisplayName) { $simple.displayName = $DisplayName }
+                if ($simpleAssigneeId) { $simple.assignTo = @{ id = $simpleAssigneeId } }
+                $inputItems.Add($simple)
+            }
+            default {
+                foreach ($item in $Tokens) { $inputItems.Add($item) }
+            }
+        }
+    }
+
+    end {
+        if ($skipProcessing) {
             return $null
         }
 
-        # Handle different parameter sets
-        if ($PSCmdlet.ParameterSetName -eq 'Token') {
-            $tokensToProcess.Add($Token)
+        if ($simpleUserError) {
+            Write-Error "Token not added: $simpleUserError"
+            return $results
         }
-        elseif ($PSCmdlet.ParameterSetName -eq 'Simple') {
-            # Create a token object from the simple parameters
-            $simpleToken = @{
-                serialNumber = $SerialNumber
-                secretKey = $SecretKey
-                manufacturer = $Manufacturer
-                model = $Model
-            }
-            
-            if ($DisplayName) {
-                $simpleToken.displayName = $DisplayName
-            }
-            
-            if ($SecretFormat -ne 'Base32') {
-                $simpleToken.secretFormat = $SecretFormat.ToLower()
-            }
-            
-            # Add user assignment if a user was resolved
-            if ($resolvedUserId) {
-                $simpleToken['assignTo'] = @{ id = $resolvedUserId }
-            }
-            
-            $tokensToProcess.Add($simpleToken)
-        }
-        else {
-            # Add each token from the pipeline
-            foreach ($currentToken in $Tokens) {
-                $tokensToProcess.Add($currentToken)
+
+        # One inventory read for duplicate detection. Graph also rejects duplicates, but checking first
+        # keeps a single duplicate from failing a whole bulk batch.
+        $existingSerials = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+        try {
+            foreach ($existing in (Invoke-MgGraphPagedRequest -Uri $baseEndpoint)) {
+                [void]$existingSerials.Add("$($existing.serialNumber)")
             }
         }
-    }
-    
-    end {
-        Write-Verbose "Processing $($tokensToProcess.Count) tokens..."
-        
-        foreach ($currentToken in $tokensToProcess) {
+        catch {
+            Write-Warning "Failed to retrieve existing tokens for duplicate checking: $(Get-OATHGraphErrorMessage -ErrorRecord $_)"
+        }
+
+        $requests = [System.Collections.Generic.List[object]]::new()
+        $seenSerials = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+        foreach ($item in $inputItems) {
             $processedCount++
-            
             try {
-                # Validate the token has the required properties
-                if (-not $currentToken.serialNumber) {
-                    Write-Warning "Token #$processedCount is missing the required 'serialNumber' property"
-                    $failedCount++
-                    continue
-                }
-                
-                if (-not $currentToken.secretKey) {
-                    Write-Warning "Token with serial number $($currentToken.serialNumber) is missing the required 'secretKey' property"
-                    $failedCount++
-                    continue
-                }
-                
-                # Check for duplicate serial number
-                $existingToken = $existingTokens | Where-Object { $_.serialNumber -eq $currentToken.serialNumber }
-                if ($existingToken) {
-                    Write-Warning "Token with serial number $($currentToken.serialNumber) already exists (ID: $($existingToken.id))"
-                    $skippedCount++
-                    continue
-                }
-                
-                # Convert secret key to Base32 if needed
-                if ($currentToken.secretKey -and (-not [regex]::IsMatch($currentToken.secretKey, '^[A-Z2-7]+=*$'))) {
-                    $originalKey = $currentToken.secretKey
-                    $format = if ($currentToken.secretFormat -and $currentToken.secretFormat -in @('hex', 'text')) {
-                        $currentToken.secretFormat
-                    } else {
-                        'Hex'  # Default assumption for non-Base32 keys is hex
-                    }
-                    
-                    try {
-                        switch ($format.ToLower()) {
-                            'hex' {
-                                # First check if it's actually a valid hex string
-                                if (-not [regex]::IsMatch($originalKey, '^[0-9a-fA-F]+$')) {
-                                    throw "Invalid hexadecimal string: $originalKey"
-                                }
-                                $currentToken.secretKey = ConvertTo-Base32 -InputString $originalKey -InputFormat 'Hex'
-                            }
-                            'text' {
-                                $currentToken.secretKey = ConvertTo-Base32 -InputString $originalKey -InputFormat 'Text'
-                            }
-                        }
-                    }
-                    catch {
-                        Write-Error "Error converting secret key for token $($currentToken.serialNumber): $_"
-                        $failedCount++
-                        continue
-                    }
-                    
-                    if (-not $currentToken.secretKey) {
-                        Write-Warning "Failed to convert secret key for token with serial number $($currentToken.serialNumber)"
-                        $failedCount++
-                        continue
-                    }
-                    
-                    Write-Verbose "Converted secret key from format '$format' to Base32 for token $($currentToken.serialNumber)"
-                }
-                
-                # Set default values for optional properties if not provided
-                if (-not $currentToken.manufacturer) {
-                    $currentToken.manufacturer = 'Yubico'
-                }
-                
-                if (-not $currentToken.model) {
-                    $currentToken.model = 'YubiKey'
-                }
-                
-                if (-not $currentToken.timeIntervalInSeconds) {
-                    $currentToken.timeIntervalInSeconds = 30
-                }
-                
-                if (-not $currentToken.hashFunction) {
-                    $currentToken.hashFunction = 'hmacsha1'
-                }
-                
-                if (-not $currentToken.displayName) {
-                    $currentToken.displayName = "YubiKey ($($currentToken.serialNumber))"
-                }
-                
-                # Process user assignment if present
-                if ($currentToken.ContainsKey('assignTo') -and $currentToken.assignTo -and $currentToken.assignTo.id) {
-                    # Verify the user ID is valid
-                    $userIdToAssign = $currentToken.assignTo.id
-                    if ($userIdToAssign -ne "null" -and -not [string]::IsNullOrWhiteSpace($userIdToAssign)) {
-                        Write-Verbose "Token will be assigned to user ID: $userIdToAssign"
-                    } else {
-                        # Remove invalid assignTo property
-                        $currentToken.Remove('assignTo')
-                    }
-                }
-                
-                # Remove any non-Graph API properties
-                $propertiesToRemove = @('secretFormat')
-                foreach ($prop in $propertiesToRemove) {
-                    if ($currentToken.ContainsKey($prop)) {
-                        $currentToken.Remove($prop)
-                    }
-                }
-                
-                # Add the token
-                Write-Verbose "Adding token with serial number: $($currentToken.serialNumber)"
-                $body = $currentToken | ConvertTo-Json -Depth 10
-                Write-Verbose "Request body: $body"
-                
-                try {
-                    $response = Invoke-MgGraphWithErrorHandling -Method POST -Uri $baseEndpoint -Body $body -ContentType "application/json"
-                    
-                    Write-Host "Successfully added token with serial number: $($currentToken.serialNumber)" -ForegroundColor Green
-                    
-                    # Display user assignment information if applicable
-                    if ($currentToken.ContainsKey('assignTo') -and $currentToken.assignTo -and $currentToken.assignTo.id) {
-                        Write-Host "  Token was assigned to user: $($currentToken.assignTo.id)" -ForegroundColor Green
-                    }
-                    
-                    $successCount++
-                    $results.Add($response)
-                }
-                catch {
-                    Write-Warning "Failed to add token with serial number $($currentToken.serialNumber): $_"
-                    $failedCount++
-                }
+                $request = ConvertTo-OATHDeviceRequest -Item $item
             }
             catch {
-                Write-Warning "Unexpected error processing token #$processedCount : $_"
+                Write-Warning "Token #$processedCount skipped: $_"
                 $failedCount++
+                continue
+            }
+
+            if ($existingSerials.Contains($request.serialNumber)) {
+                Write-Warning "Token with serial number $($request.serialNumber) already exists"
+                $skippedCount++
+                continue
+            }
+            if (-not $seenSerials.Add($request.serialNumber)) {
+                Write-Warning "Token with serial number $($request.serialNumber) appears more than once in the input; skipping the duplicate"
+                $skippedCount++
+                continue
+            }
+            $requests.Add($request)
+        }
+
+        # A lone token uses the single-item POST; several use bulk create (which also supports assignTo)
+        $single = @()
+        $bulk = @($requests)
+        if ($bulk.Count -eq 1) {
+            $single = $bulk
+            $bulk = @()
+        }
+
+        $batchSize = $Script:OATHBulkBatchSize
+        if (-not $batchSize -or $batchSize -lt 1) { $batchSize = 50 }
+
+        for ($offset = 0; $offset -lt $bulk.Count; $offset += $batchSize) {
+            $batch = @($bulk[$offset..([Math]::Min($offset + $batchSize, $bulk.Count) - 1)])
+            $value = for ($i = 0; $i -lt $batch.Count; $i++) {
+                $entry = [ordered]@{ '@contentId' = "$($i + 1)" }
+                foreach ($key in $batch[$i].Keys) { $entry[$key] = $batch[$i][$key] }
+                $entry
+            }
+            $body = [ordered]@{ '@context' = '#$delta'; value = @($value) }
+
+            Write-Verbose "Creating $($batch.Count) tokens in one bulk request"
+            $response = $null
+            try {
+                $response = Invoke-MgGraphWithErrorHandling -Method PATCH -Uri $baseEndpoint -Body $body
+            }
+            catch {
+                # The request may have succeeded server-side even if the gateway timed out, so check which
+                # tokens exist before retrying the rest one at a time
+                Write-Warning "Bulk create of $($batch.Count) tokens failed ($(Get-OATHGraphErrorMessage -ErrorRecord $_)). Checking which were created and retrying the rest one at a time."
+                foreach ($request in $batch) {
+                    $existing = $null
+                    try { $existing = @(Find-OATHTokenBySerial -SerialNumber $request.serialNumber -ApiVersion $ApiVersion) | Select-Object -First 1 } catch { $existing = $null }
+                    if ($existing) {
+                        Write-Host "Successfully added token with serial number: $($request.serialNumber)" -ForegroundColor Green
+                        $successCount++
+                        $results.Add($existing)
+                        continue
+                    }
+                    $added = Add-SingleToken -Request $request
+                    if ($added) { $successCount++; $results.Add($added) } else { $failedCount++ }
+                }
+                continue
+            }
+
+            # Graph returns one entry per item, in order. Failed items carry a DataModificationException.
+            $created = @($response.value)
+            for ($i = 0; $i -lt $batch.Count; $i++) {
+                $request = $batch[$i]
+                $match = $created | Where-Object { $_.serialNumber -ceq $request.serialNumber -and $_.id } | Select-Object -First 1
+                if ($match) {
+                    Write-Host "Successfully added token with serial number: $($request.serialNumber)" -ForegroundColor Green
+                    $successCount++
+                    $results.Add($match)
+                    continue
+                }
+
+                $entry = if ($created.Count -eq $batch.Count) { $created[$i] } else { $null }
+                $failure = if ($entry) { $entry.'@Core.DataModificationException' } else { $null }
+                if ($failure) {
+                    $code = $failure.info.code
+                    $reason = if ($code -eq 'oathTokenNotUnique') {
+                        "A token with this serial number or secret key already exists. Serial numbers and secret keys must be unique in the tenant."
+                    } else {
+                        "$(("$($failure.info.message)" -replace '\s+', ' ').Trim()) (HTTP $($failure.responseCode)$(if ($code) { ", $code" }))"
+                    }
+                    Write-Warning "Failed to add token with serial number $($request.serialNumber): $reason"
+                    $failedCount++
+                }
+                else {
+                    Write-Verbose "Bulk response didn't include $($request.serialNumber); retrying it on its own"
+                    $added = Add-SingleToken -Request $request
+                    if ($added) { $successCount++; $results.Add($added) } else { $failedCount++ }
+                }
             }
         }
-        
-        # Output summary
+
+        foreach ($request in $single) {
+            $added = Add-SingleToken -Request $request
+            if ($added) { $successCount++; $results.Add($added) } else { $failedCount++ }
+        }
+
         Write-Host "`nToken Addition Summary:" -ForegroundColor Cyan
         Write-Host "  Total Processed: $processedCount" -ForegroundColor White
         Write-Host "  Successfully Added: $successCount" -ForegroundColor Green
         Write-Host "  Skipped (Already Exists): $skippedCount" -ForegroundColor Yellow
         Write-Host "  Failed: $failedCount" -ForegroundColor Red
-        
+
         return $results
     }
 }

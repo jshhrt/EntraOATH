@@ -3,25 +3,32 @@
     Gets OATH hardware tokens from Microsoft Entra ID
 .DESCRIPTION
     Retrieves OATH hardware tokens from Microsoft Entra ID via the Microsoft Graph API.
-    Can filter by status, ID, serial number, or user assignment.
+    Can filter by status, ID, serial number, or user assignment. Filters are applied by Graph
+    where possible, so large tenants don't download the whole inventory.
 .PARAMETER TokenId
     The ID of a specific token to retrieve
 .PARAMETER SerialNumber
-    Filter tokens by serial number (can include wildcards)
+    Filter tokens by serial number. Matching is case-sensitive. Supports wildcards (* ? []);
+    a trailing * (for example "1234*") is filtered by Graph, other patterns are matched locally.
 .PARAMETER UserId
-    Filter tokens assigned to a specific user ID or UPN
+    Filter tokens assigned to a specific user (object ID or UPN)
+.PARAMETER Methods
+    With -UserId, read the user's hardware OATH methods (/users/{id}/authentication/hardwareOathMethods)
+    instead of filtering the inventory. Useful when you have per-user permissions but not inventory permissions.
 .PARAMETER Status
-    Filter tokens by status (available, assigned, activated)
+    Filter tokens by status (available, assigned, activated, failedActivation)
 .PARAMETER IncludeAll
     Include all tokens regardless of status
 .PARAMETER AvailableOnly
     Only include tokens that are available (not assigned)
 .PARAMETER AssignedOnly
-    Only include tokens that are assigned to users
+    Only include tokens that are assigned to users but not activated
 .PARAMETER ActivatedOnly
     Only include tokens that are activated
+.PARAMETER FailedActivationOnly
+    Only include tokens whose last activation attempt failed
 .PARAMETER ApiVersion
-    The Microsoft Graph API version to use. Defaults to 'beta'.
+    The Microsoft Graph API version to use. Defaults to 'beta' (hardware OATH is not in v1.0).
 .EXAMPLE
     Get-OATHToken
     Gets all hardware OATH tokens in the tenant
@@ -35,12 +42,13 @@
     Get-OATHToken -UserId "user@contoso.com"
     Gets all tokens assigned to the specified user
 .EXAMPLE
-    Get-OATHToken -AvailableOnly
-    Gets only tokens that are available for assignment
+    Get-OATHToken -Status failedActivation
+    Gets tokens whose activation failed, for example because of a wrong code
 .NOTES
-    Requires Microsoft.Graph.Authentication module and appropriate permissions:
-    - Policy.ReadWrite.AuthenticationMethod
-    - Directory.Read.All
+    Requires Microsoft.Graph.Authentication and these permissions:
+    - Policy.ReadWrite.AuthenticationMethod (or Policy.Read.All for read-only use)
+    - User.Read.All (for -UserId)
+    - UserAuthenticationMethod.Read.All (for -UserId -Methods)
 #>
 
 function Get-OATHToken {
@@ -49,160 +57,116 @@ function Get-OATHToken {
     param(
         [Parameter(ParameterSetName = 'ById', Mandatory = $true)]
         [string]$TokenId,
-        
+
         [Parameter(ParameterSetName = 'BySerial')]
         [string]$SerialNumber,
-        
+
         [Parameter(ParameterSetName = 'ByUser')]
         [string]$UserId,
-        
+
+        [Parameter(ParameterSetName = 'ByUser')]
+        [switch]$Methods,
+
         [Parameter(ParameterSetName = 'ByStatus')]
-        [ValidateSet('available', 'assigned', 'activated')]
+        [ValidateSet('available', 'assigned', 'activated', 'failedActivation')]
         [string]$Status,
-        
+
         [Parameter(ParameterSetName = 'All')]
         [switch]$IncludeAll,
-        
+
         [Parameter(ParameterSetName = 'ByStatus')]
         [switch]$AvailableOnly,
-        
+
         [Parameter(ParameterSetName = 'ByStatus')]
         [switch]$AssignedOnly,
-        
+
         [Parameter(ParameterSetName = 'ByStatus')]
         [switch]$ActivatedOnly,
-        
+
+        [Parameter(ParameterSetName = 'ByStatus')]
+        [switch]$FailedActivationOnly,
+
         [Parameter()]
         [string]$ApiVersion = "beta"
     )
-    
+
     begin {
-        # Initialize the skip processing flag at the start of each function call
-        $script:skipProcessing = $false
-        
-        # Ensure we're connected to Graph
-        if (-not (Test-MgConnection)) {
-            $script:skipProcessing = $true
-            # Return here only exits the begin block, not the function
-            return
+        $skipProcessing = -not (Test-MgConnection)
+        $baseEndpoint = Get-OATHDevicesUri -ApiVersion $ApiVersion
+
+        function Get-FilteredTokens([string]$Filter) {
+            $uri = if ($Filter) { "$baseEndpoint`?`$filter=$([uri]::EscapeDataString($Filter))" } else { $baseEndpoint }
+            return Invoke-MgGraphPagedRequest -Uri $uri
         }
-        
-        $baseEndpoint = "https://graph.microsoft.com/$ApiVersion/directory/authenticationMethodDevices/hardwareOathDevices"
     }
-    
+
     process {
-        # Skip all processing if the connection check failed
-        if ($script:skipProcessing) {
-            # Explicitly return null from the process block
+        if ($skipProcessing) {
             return $null
         }
-        
+
         try {
-            # Handle single token retrieval by ID
             if ($PSCmdlet.ParameterSetName -eq 'ById') {
-                if (-not (Test-OATHTokenId -TokenId $TokenId)) {
-                    Write-Error "Invalid token ID format"
-                    return
-                }
-                
-                $endpoint = "$baseEndpoint/$TokenId"
-                $token = Invoke-MgGraphWithErrorHandling -Uri $endpoint
-                
-                # Transform and return token
-                return [PSCustomObject]@{
-                    PSTypeName = 'OATHToken'
-                    Id = $token.id
-                    SerialNumber = $token.serialNumber
-                    DisplayName = $token.displayName
-                    Manufacturer = $token.manufacturer
-                    Model = $token.model
-                    Status = $token.status
-                    HashFunction = $token.hashFunction
-                    TimeInterval = $token.timeIntervalInSeconds
-                    LastUsed = if ($token.lastUsedDateTime) { [datetime]$token.lastUsedDateTime } else { $null }
-                    AssignedToId = $token.assignedTo.id
-                    AssignedToName = $token.assignedTo.displayName
-                    AssignedToUpn = $token.assignedTo.userPrincipalName
-                    Created = if ($token.createdDateTime) { [datetime]$token.createdDateTime } else { $null }
-                    RawObject = $token
-                }
+                return Resolve-OATHToken -TokenId $TokenId -ApiVersion $ApiVersion
             }
-            else {
-                # Handle user resolution if needed
-                if ($UserId) {
-                    $user = Get-MgUserByIdentifier -Identifier $UserId
-                    if (-not $user) {
-                        Write-Error "User not found: $UserId"
-                        return
+
+            $items = switch ($PSCmdlet.ParameterSetName) {
+                'BySerial' {
+                    $serial = "$SerialNumber".Trim()
+                    if (-not $serial) {
+                        Get-FilteredTokens
                     }
-                    $UserId = $user.id
-                }
-                
-                # Get all tokens first (all pages)
-                $tokens = @{ value = Invoke-MgGraphPagedRequest -Uri $baseEndpoint }
-                
-                # Filter by status if needed
-                if ($Status -or $AvailableOnly -or $AssignedOnly -or $ActivatedOnly) {
-                    $statusFilter = if ($Status) { $Status }
-                                   elseif ($AvailableOnly) { 'available' }
-                                   elseif ($AssignedOnly) { 'assigned' }
-                                   elseif ($ActivatedOnly) { 'activated' }
-                                   else { $null }
-                    
-                    if ($statusFilter) {
-                        $tokens.value = $tokens.value | Where-Object { $_.status -eq $statusFilter }
-                    }
-                }
-                
-                # Filter by serial number if provided
-                if ($SerialNumber) {
-                    if ($SerialNumber -like "*[?*]*") {
-                        # Wildcard search
-                        $wildcardPattern = $SerialNumber -replace '\*', '.*' -replace '\?', '.'
-                        $tokens.value = $tokens.value | Where-Object { $_.serialNumber -match "^$wildcardPattern$" }
+                    elseif (-not [System.Management.Automation.WildcardPattern]::ContainsWildcardCharacters($serial)) {
+                        Find-OATHTokenBySerial -SerialNumber $serial -ApiVersion $ApiVersion
                     }
                     else {
-                        # Exact match
-                        $tokens.value = $tokens.value | Where-Object { $_.serialNumber -eq $SerialNumber }
+                        $prefix = $serial.TrimEnd('*')
+                        $candidates = if ($serial.EndsWith('*') -and $prefix -and -not [System.Management.Automation.WildcardPattern]::ContainsWildcardCharacters($prefix)) {
+                            Get-FilteredTokens "startswith(serialNumber,$(ConvertTo-ODataLiteral -Value $prefix))"
+                        }
+                        else {
+                            Get-FilteredTokens
+                        }
+                        $candidates | Where-Object { $_.serialNumber -clike $serial }
                     }
                 }
-                
-                # Filter by user if provided
-                if ($UserId) {
-                    $tokens.value = $tokens.value | Where-Object { $_.assignedTo.id -eq $UserId }
-                }
-                
-                # Transform and return tokens. Guard against the PowerShell pipeline quirk where
-                # a $null value (left over when a Where-Object filter matches nothing) is treated
-                # as a single pipeline item rather than zero items - without this check, filters
-                # that match nothing would incorrectly produce one bogus all-null token object.
-                if (-not $tokens.value) {
-                    return @()
-                }
-                
-                return $tokens.value | ForEach-Object {
-                    [PSCustomObject]@{
-                        PSTypeName = 'OATHToken'
-                        Id = $_.id
-                        SerialNumber = $_.serialNumber
-                        DisplayName = $_.displayName
-                        Manufacturer = $_.manufacturer
-                        Model = $_.model
-                        Status = $_.status
-                        HashFunction = $_.hashFunction
-                        TimeInterval = $_.timeIntervalInSeconds
-                        LastUsed = if ($_.lastUsedDateTime) { [datetime]$_.lastUsedDateTime } else { $null }
-                        AssignedToId = $_.assignedTo.id
-                        AssignedToName = $_.assignedTo.displayName
-                        AssignedToUpn = $_.assignedTo.userPrincipalName
-                        Created = if ($_.createdDateTime) { [datetime]$_.createdDateTime } else { $null }
-                        RawObject = $_
+                'ByUser' {
+                    $user = Get-MgUserByIdentifier -Identifier $UserId -ApiVersion $ApiVersion
+                    if ($Methods) {
+                        Invoke-MgGraphPagedRequest -Uri (Get-OATHUserMethodsUri -UserId $user.id -ApiVersion $ApiVersion)
                     }
+                    else {
+                        Get-FilteredTokens "assignedTo/id eq $(ConvertTo-ODataLiteral -Value $user.id)"
+                    }
+                }
+                'ByStatus' {
+                    $statusFilter = if ($Status) { $Status }
+                                    elseif ($AvailableOnly) { 'available' }
+                                    elseif ($AssignedOnly) { 'assigned' }
+                                    elseif ($ActivatedOnly) { 'activated' }
+                                    elseif ($FailedActivationOnly) { 'failedActivation' }
+                    if ($statusFilter) {
+                        Get-FilteredTokens "status eq $(ConvertTo-ODataLiteral -Value $statusFilter)"
+                    }
+                    else {
+                        Get-FilteredTokens
+                    }
+                }
+                default {
+                    Get-FilteredTokens
                 }
             }
+
+            # Guard against a $null result being treated as one pipeline item
+            if (-not $items) {
+                return @()
+            }
+
+            return @($items) | ConvertTo-OATHTokenObject
         }
         catch {
-            Write-Error "Error retrieving OATH tokens: $_"
+            $reason = if ($_.Exception.Data['StatusCode']) { Get-OATHGraphErrorMessage -ErrorRecord $_ } else { "$_" }
+            Write-Error "Error retrieving OATH tokens: $reason"
         }
     }
 }

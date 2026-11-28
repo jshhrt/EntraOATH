@@ -2,31 +2,38 @@
 .SYNOPSIS
     Removes OATH hardware tokens from Microsoft Entra ID
 .DESCRIPTION
-    Removes one or more OATH hardware tokens from Microsoft Entra ID via the Microsoft Graph API.
-    Can remove tokens by ID, serial number, or other criteria.
+    Deletes one or more OATH hardware tokens from the Microsoft Entra ID inventory via the
+    Microsoft Graph API.
+
+    Entra only deletes unassigned tokens. An assigned token is refused unless -UnassignFirst is
+    given, in which case it is unassigned from its user and then deleted.
 .PARAMETER TokenId
-    The ID of the token to remove
+    The ID of the token to remove. Accepts pipeline input from Get-OATHToken.
 .PARAMETER SerialNumber
-    The serial number of the token to remove
+    The serial number of the token to remove. Must match exactly, including case.
+.PARAMETER UnassignFirst
+    If the token is assigned, unassign it from its user before deleting it. The user loses the
+    token as a sign-in method.
 .PARAMETER Force
     Suppress confirmation prompts
 .PARAMETER ApiVersion
-    The Microsoft Graph API version to use. Defaults to 'beta'.
+    The Microsoft Graph API version to use. Defaults to 'beta' (hardware OATH is not in v1.0).
 .EXAMPLE
     Remove-OATHToken -TokenId "00000000-0000-0000-0000-000000000000"
-    
+
     Removes the token with the specified ID after confirmation
 .EXAMPLE
-    Remove-OATHToken -SerialNumber "12345678" -Force
-    
-    Removes the token with the specified serial number without confirmation
+    Remove-OATHToken -SerialNumber "12345678" -UnassignFirst -Force
+
+    Unassigns the token from its user if needed, then removes it, without confirmation
 .EXAMPLE
     Get-OATHToken -AvailableOnly | Remove-OATHToken -Force
-    
+
     Removes all available (unassigned) tokens without confirmation
 .NOTES
-    Requires Microsoft.Graph.Authentication module and appropriate permissions:
+    Requires Microsoft.Graph.Authentication and these permissions:
     - Policy.ReadWrite.AuthenticationMethod
+    - UserAuthenticationMethod.ReadWrite.All (only with -UnassignFirst)
 #>
 
 function Remove-OATHToken {
@@ -36,145 +43,91 @@ function Remove-OATHToken {
         [Parameter(ParameterSetName = 'ById', Mandatory = $true, Position = 0, ValueFromPipelineByPropertyName = $true)]
         [Alias('Id')]
         [string]$TokenId,
-        
+
         [Parameter(ParameterSetName = 'BySerial', Mandatory = $true)]
         [string]$SerialNumber,
-        
+
+        [Parameter()]
+        [switch]$UnassignFirst,
+
         [Parameter()]
         [switch]$Force,
-        
+
         [Parameter()]
         [string]$ApiVersion = 'beta'
     )
-    
+
     begin {
-        # Initialize the skip processing flag at the start of each function call
-        $script:skipProcessing = $false
-        
-        # Ensure we're connected to Graph
-        if (-not (Test-MgConnection)) {
-            $script:skipProcessing = $true
-            # Return here only exits the begin block, not the function
-            return
-        }
-        
-        $baseEndpoint = "https://graph.microsoft.com/$ApiVersion/directory/authenticationMethodDevices/hardwareOathDevices"
-        
-        # Initialize counters for reporting when processing multiple tokens
+        $skipProcessing = -not (Test-MgConnection)
+
         $successCount = 0
         $failedCount = 0
         $processedCount = 0
     }
-    
+
     process {
-        # Skip all processing if the connection check failed
-        if ($script:skipProcessing) {
+        if ($skipProcessing) {
             return $false
         }
 
+        $processedCount++
+
         try {
-            $processedCount++
-            $targetTokens = @()
-            
-            # Resolve token by ID or serial number
-            if ($PSCmdlet.ParameterSetName -eq 'ById') {
-                # Validate token ID format
-                if (-not (Test-OATHTokenId -TokenId $TokenId)) {
-                    Write-Error "Invalid token ID format: $TokenId"
-                    return $false
+            $lookup = if ($PSCmdlet.ParameterSetName -eq 'ById') { @{ TokenId = $TokenId } } else { @{ SerialNumber = $SerialNumber } }
+            $token = Resolve-OATHToken @lookup -ApiVersion $ApiVersion
+
+            $displayName = if ($token.DisplayName) { $token.DisplayName } else { $token.Id }
+            $serialDisplay = if ($token.SerialNumber) { " (S/N: $($token.SerialNumber))" } else { "" }
+            $deviceUri = "$(Get-OATHDevicesUri -ApiVersion $ApiVersion)/$($token.Id)"
+
+            $isAssigned = [bool]$token.AssignedToId
+            if ($isAssigned -and -not $UnassignFirst) {
+                $owner = if ($token.AssignedToName) { "$($token.AssignedToName) ($($token.AssignedToId))" } else { $token.AssignedToId }
+                throw "Token $displayName$serialDisplay is assigned to user $owner. Entra only deletes unassigned tokens; unassign it first or use -UnassignFirst."
+            }
+
+            $action = if ($isAssigned) { "Unassign from $($token.AssignedToName) and remove" } else { "Remove" }
+            if (-not ($Force -or $PSCmdlet.ShouldProcess("Token $displayName$serialDisplay", $action))) {
+                Write-Warning "Removal of token $displayName$serialDisplay was canceled by user."
+                return $false
+            }
+
+            if ($isAssigned) {
+                Write-Warning "Unassigning token $displayName$serialDisplay from $($token.AssignedToName); the user can no longer sign in with it."
+                $methodUri = "$(Get-OATHUserMethodsUri -UserId $token.AssignedToId -ApiVersion $ApiVersion)/$($token.Id)"
+                try {
+                    Invoke-MgGraphWithErrorHandling -Method DELETE -Uri $methodUri | Out-Null
                 }
-                
-                $targetTokens += @{
-                    Id = $TokenId
-                    DisplayName = $TokenId  # Use ID as display name if we don't fetch full details
+                catch {
+                    throw "Failed to unassign token $displayName$serialDisplay before removal: $(Get-OATHGraphErrorMessage -ErrorRecord $_)"
                 }
             }
-            elseif ($PSCmdlet.ParameterSetName -eq 'BySerial') {
-                # Find token by serial number
-                $tokens = Get-OATHToken
-                $matchingTokens = $tokens | Where-Object { $_.SerialNumber -eq $SerialNumber }
-                
-                if (-not $matchingTokens -or $matchingTokens.Count -eq 0) {
-                    Write-Error "No token found with serial number: $SerialNumber"
-                    return $false
-                }
-                
-                if ($matchingTokens.Count -gt 1) {
-                    Write-Warning "Multiple tokens found with serial number $SerialNumber. Using first match."
-                }
-                
-                $targetTokens += $matchingTokens | Select-Object -First 1
+
+            try {
+                Invoke-MgGraphWithErrorHandling -Method DELETE -Uri $deviceUri | Out-Null
             }
-            elseif ($PSCmdlet.ParameterSetName -eq 'InputObject') {
-                # This handles input from the pipeline (e.g., from Get-OATHToken)
-                $targetTokens += $_
+            catch {
+                throw "Failed to remove token $displayName$serialDisplay`: $(Get-OATHGraphErrorMessage -ErrorRecord $_)"
             }
-            
-            foreach ($token in $targetTokens) {
-                $endpoint = "$baseEndpoint/$($token.Id)"
-                $displayName = if ($token.DisplayName) { $token.DisplayName } else { $token.Id }
-                $serialDisplay = if ($token.SerialNumber) { " (S/N: $($token.SerialNumber))" } else { "" }
-                
-                # Check if token is assigned to a user and warn
-                if ($token.AssignedToId -or $token.assignedTo.id) {
-                    $assignedToName = if ($token.AssignedToName) { $token.AssignedToName } elseif ($token.assignedTo.displayName) { $token.assignedTo.displayName } else { "Unknown User" }
-                    $assignedToId = if ($token.AssignedToId) { $token.AssignedToId } elseif ($token.assignedTo.id) { $token.assignedTo.id } else { "Unknown ID" }
-                    
-                    # Extra warning for assigned tokens
-                    if (-not $Force) {
-                        Write-Warning "Token $displayName$serialDisplay is assigned to user $assignedToName ($assignedToId)."
-                        Write-Warning "Removing this token will impact the user's ability to authenticate."
-                    }
-                }
-                
-                # Confirm removal unless Force is specified
-                if ($Force -or $PSCmdlet.ShouldProcess("Token $displayName$serialDisplay", "Remove")) {
-                    try {
-                        Write-Verbose "Removing token: $displayName$serialDisplay"
-                        Invoke-MgGraphWithErrorHandling -Method DELETE -Uri $endpoint -ErrorAction Stop
-                        
-                        Write-Host "Successfully removed token: $displayName$serialDisplay" -ForegroundColor Green
-                        $successCount++
-                        
-                        # In single item mode, return true
-                        if ($targetTokens.Count -eq 1) {
-                            return $true
-                        }
-                    }
-                    catch {
-                        $errorMessage = "Failed to remove token $displayName$serialDisplay`: $_"
-                        Write-Error $errorMessage
-                        $failedCount++
-                        
-                        # In single item mode, return false
-                        if ($targetTokens.Count -eq 1) {
-                            return $false
-                        }
-                    }
-                }
-                else {
-                    # User declined confirmation
-                    Write-Warning "Removal of token $displayName$serialDisplay was canceled by user."
-                    return $false
-                }
-            }
+
+            Write-Host "Successfully removed token: $displayName$serialDisplay" -ForegroundColor Green
+            $successCount++
+            return $true
         }
         catch {
-            Write-Error "Error in Remove-OATHToken: $_"
+            $failedCount++
+            Write-Error "$_"
             return $false
         }
     }
-    
+
     end {
-        # Only show summary if processing multiple tokens
+        # Only show a summary when several tokens were piped in
         if ($processedCount -gt 1) {
             Write-Host "`nToken Removal Summary:" -ForegroundColor Cyan
             Write-Host "  Total Processed: $processedCount" -ForegroundColor White
             Write-Host "  Successfully Removed: $successCount" -ForegroundColor Green
             Write-Host "  Failed: $failedCount" -ForegroundColor Red
-            
-            # Return true if at least one token was successfully removed
-            return $successCount -gt 0
         }
     }
 }
