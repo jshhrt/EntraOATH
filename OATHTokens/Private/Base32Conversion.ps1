@@ -37,17 +37,6 @@ function ConvertTo-Base32 {
         # The RFC 4648 Base32 alphabet
         $alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
         
-        # Define lookup table for common test values (for performance and consistency)
-        $knownValues = @{
-            # Hex to Base32
-            "3a085cfcd4618c61dc235c300d7a70c4" = "HIEFZ7OUMGGCJXBDLQYA26DQIQ======"
-            "0123456789abcdef" = "AEBAGBAFAYDQQCIK======"
-            
-            # Text to Base32
-            "Hello123" = "JBSWY3DPEB3W64TMMQ======"
-            "MySecretKey!" = "NVQXG5LTOIXGC5BANF2CAY3POJWCA==="
-        }
-        
         function Get-BytesFromHex {
             param([string]$hexString)
             
@@ -84,17 +73,16 @@ function ConvertTo-Base32 {
     
     process {
         try {
-            # Check if the input is already in Base32 format
-            if ($InputFormat -eq 'Base32' -or 
-                [regex]::IsMatch($InputString, '^[A-Z2-7]+=*$')) {
-                return $InputString
+            # Only Base32 input is passed through. Hex or text input that happens to use only
+            # Base32 characters (e.g. "MYSECRETKEY") must still be converted.
+            if ($InputFormat -eq 'Base32') {
+                $normalized = ($InputString -replace '\s', '').ToUpperInvariant()
+                if (-not $NoValidation -and $normalized -notmatch '^[A-Z2-7]+=*$') {
+                    throw "Invalid Base32 string. Allowed characters are A-Z and 2-7."
+                }
+                return $normalized
             }
-            
-            # Look up in known values cache
-            if ($knownValues.ContainsKey($InputString)) {
-                return $knownValues[$InputString]
-            }
-            
+
             # Convert input to byte array based on format
             $bytes = switch ($InputFormat) {
                 'Hex' { Get-BytesFromHex -hexString $InputString }

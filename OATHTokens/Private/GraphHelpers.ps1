@@ -8,40 +8,61 @@
     These functions are not exported by the module and are for internal use only.
 #>
 
+# Each entry lists the permissions that satisfy one requirement. Any one of them is enough.
+$Script:OATHPermissionRequirements = @(
+    [PSCustomObject]@{
+        Purpose = 'manage the hardware OATH token inventory'
+        Scopes  = @('Policy.ReadWrite.AuthenticationMethod')
+    }
+    [PSCustomObject]@{
+        Purpose = 'assign, activate, deactivate and unassign tokens for users'
+        Scopes  = @('UserAuthenticationMethod.ReadWrite.All', 'UserAuthMethod-HardwareOATH.ReadWrite.All')
+    }
+    [PSCustomObject]@{
+        Purpose = 'look up users'
+        Scopes  = @('User.Read.All', 'User.ReadBasic.All', 'User.ReadWrite.All', 'Directory.Read.All', 'Directory.ReadWrite.All')
+    }
+)
+
+$Script:OATHRecommendedScopes = @(
+    'Policy.ReadWrite.AuthenticationMethod',
+    'UserAuthenticationMethod.ReadWrite.All',
+    'User.Read.All'
+)
+
 function Test-MgConnection {
     [CmdletBinding()]
     [OutputType([bool])]
-    param(
-        [Parameter()]
-        [string[]]$RequiredScopes = @(
-            'Policy.ReadWrite.AuthenticationMethod',
-            'Directory.Read.All'
-        )
-    )
-    
+    param()
+
     try {
         $context = Get-MgContext -ErrorAction Stop
-        
+
         if (-not $context) {
-            Write-Warning "Not connected to Microsoft Graph. Please run Connect-MgGraph first."
+            Write-Warning "Not connected to Microsoft Graph. Run: Connect-MgGraph -Scopes '$($Script:OATHRecommendedScopes -join "','")'"
             return $false
         }
-        
-        $missingScopes = @()
-        foreach ($scope in $RequiredScopes) {
-            if ($context.Scopes -notcontains $scope) {
-                $missingScopes += $scope
+
+        $grantedScopes = @($context.Scopes)
+        $missing = foreach ($requirement in $Script:OATHPermissionRequirements) {
+            $satisfied = $requirement.Scopes | Where-Object { $grantedScopes -contains $_ }
+            if (-not $satisfied) { $requirement }
+        }
+
+        # Warn once per connection rather than on every call
+        $warningKey = "$($context.TenantId)|$($context.Account)|$($context.ClientId)|$($grantedScopes -join ',')"
+        if ($missing -and $Script:OATHScopeWarningKey -ne $warningKey) {
+            $Script:OATHScopeWarningKey = $warningKey
+            foreach ($requirement in $missing) {
+                Write-Warning "Missing Microsoft Graph permission to $($requirement.Purpose): needs $($requirement.Scopes -join ' or ')."
             }
+            if ($context.AuthType -ne 'AppOnly') {
+                Write-Warning "Reconnect with: Connect-MgGraph -Scopes '$($Script:OATHRecommendedScopes -join "','")'"
+                Write-Warning "Delegated sign-in also needs the Authentication Policy Administrator role (inventory) and the Authentication Administrator role (per-user actions; Privileged Authentication Administrator for admin users)."
+            }
+            # Still return true: the connection works, and Graph reports any permission errors itself
         }
-        
-        if ($missingScopes.Count -gt 0) {
-            $scopeString = $RequiredScopes -join "',''"
-            Write-Warning "Missing recommended Microsoft Graph permissions: $($missingScopes -join ', ')"
-            Write-Warning "Consider reconnecting with: Connect-MgGraph -Scopes '$scopeString'"
-            # Still return true since we have a connection, just missing permissions
-            # Let Graph API handle permission errors naturally
-        }
-        
+
         return $true
     }
     catch {
@@ -51,150 +72,202 @@ function Test-MgConnection {
     }
 }
 
+function ConvertTo-ODataLiteral {
+    <#
+    .SYNOPSIS
+        Quotes a value for use in an OData $filter, doubling any single quotes.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyString()]
+        [string]$Value
+    )
+
+    return "'" + ($Value -replace "'", "''") + "'"
+}
+
+function New-GraphRequestException {
+    # Builds an ErrorRecord that keeps the Graph error details in Exception.Data
+    param(
+        [int]$StatusCode,
+        [string]$ErrorCode,
+        [string]$GraphMessage,
+        [string]$RequestId,
+        [string]$Method,
+        [string]$Uri
+    )
+
+    $text = if ($GraphMessage) { $GraphMessage } else { "HTTP $StatusCode" }
+    $codeText = if ($ErrorCode) { " (ErrorCode: $ErrorCode)" } else { '' }
+    $exception = [System.Exception]::new("Graph API request failed: $text$codeText")
+    $exception.Data['StatusCode'] = $StatusCode
+    $exception.Data['ErrorCode'] = $ErrorCode
+    $exception.Data['GraphMessage'] = $GraphMessage
+    $exception.Data['RequestId'] = $RequestId
+    $exception.Data['Method'] = $Method
+    $exception.Data['Uri'] = $Uri
+
+    $category = switch ($StatusCode) {
+        400 { [System.Management.Automation.ErrorCategory]::InvalidArgument }
+        401 { [System.Management.Automation.ErrorCategory]::AuthenticationError }
+        403 { [System.Management.Automation.ErrorCategory]::PermissionDenied }
+        404 { [System.Management.Automation.ErrorCategory]::ObjectNotFound }
+        409 { [System.Management.Automation.ErrorCategory]::ResourceExists }
+        default { [System.Management.Automation.ErrorCategory]::InvalidOperation }
+    }
+
+    $errorId = if ($ErrorCode) { "Graph.$ErrorCode" } else { "Graph.Http$StatusCode" }
+    return [System.Management.Automation.ErrorRecord]::new($exception, $errorId, $category, $Uri)
+}
+
+function Get-GraphErrorDetail {
+    # Extracts code/message/requestId from a Graph error response body (hashtable, PSObject or JSON string)
+    param($Response)
+
+    $detail = @{ ErrorCode = $null; GraphMessage = $null; RequestId = $null }
+    if ($null -eq $Response) { return $detail }
+
+    $body = $Response
+    if ($body -is [string]) {
+        try { $body = $body | ConvertFrom-Json -AsHashtable -ErrorAction Stop } catch { $detail.GraphMessage = $Response; return $detail }
+    }
+
+    $graphError = $body.error
+    if ($graphError) {
+        $detail.ErrorCode = $graphError.code
+        $detail.GraphMessage = $graphError.message
+        if ($graphError.innerError) {
+            $detail.RequestId = $graphError.innerError.'request-id'
+            if (-not $detail.RequestId) { $detail.RequestId = $graphError.innerError.requestId }
+        }
+
+        # Some messages use non-breaking spaces (U+202F) between words; normalise so matching works
+        if ($detail.GraphMessage) {
+            $detail.GraphMessage = ($detail.GraphMessage -replace '\s+', ' ').Trim()
+        }
+
+        # Some per-user authentication endpoints wrap a second JSON error inside the message
+        if ($detail.GraphMessage -and $detail.GraphMessage.TrimStart().StartsWith('{')) {
+            try {
+                $inner = $detail.GraphMessage | ConvertFrom-Json -AsHashtable -ErrorAction Stop
+                if ($inner.Message) { $detail.GraphMessage = $inner.Message }
+                if ($inner.ErrorCode -and (-not $detail.ErrorCode -or $detail.ErrorCode -eq 'UnknownError')) { $detail.ErrorCode = $inner.ErrorCode }
+            }
+            catch {
+                Write-Verbose "Could not parse nested Graph error message."
+            }
+        }
+    }
+
+    return $detail
+}
+
+function Invoke-OATHGraphRawRequest {
+    # Thin wrapper over Invoke-MgGraphRequest that never throws on HTTP errors and returns status, headers and body
+    param(
+        [string]$Method,
+        [string]$Uri,
+        [string]$Body,
+        [string]$ContentType,
+        [hashtable]$Headers
+    )
+
+    $statusCode = $null
+    $responseHeaders = $null
+    $params = @{
+        Method                  = $Method
+        Uri                     = $Uri
+        SkipHttpErrorCheck      = $true
+        StatusCodeVariable      = 'statusCode'
+        ResponseHeadersVariable = 'responseHeaders'
+        ErrorAction             = 'Stop'
+    }
+    if ($Body) {
+        $params['Body'] = $Body
+        $params['ContentType'] = $ContentType
+    }
+    if ($Headers) {
+        $params['Headers'] = $Headers
+    }
+
+    $responseBody = Invoke-MgGraphRequest @params
+    return [PSCustomObject]@{
+        StatusCode = $statusCode
+        Headers    = $responseHeaders
+        Body       = $responseBody
+    }
+}
+
 function Invoke-MgGraphWithErrorHandling {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
         [string]$Uri,
-        
+
         [Parameter()]
         [string]$Method = "GET",
-        
+
         [Parameter()]
-        [string]$Body,
-        
+        [object]$Body,
+
         [Parameter()]
         [string]$ContentType = "application/json",
-        
+
+        [Parameter()]
+        [hashtable]$Headers,
+
         [Parameter()]
         [int]$MaxRetries = 3,
-        
+
         [Parameter()]
-        [int]$RetryDelaySeconds = 2,
-        
-        [Parameter()]
-        [switch]$IncludeStatistics
+        [int]$RetryDelaySeconds = 2
     )
-    
-    # Ensure we're connected to Graph
-    if (-not (Test-MgConnection)) {
-        throw "Microsoft Graph connection required."
+
+    $retryableStatusCodes = @(408, 429, 500, 502, 503, 504)
+    $attempt = 0
+
+    $requestBody = $null
+    if ($null -ne $Body -and "$Body" -ne '') {
+        $requestBody = if ($Body -is [string]) { $Body } else { $Body | ConvertTo-Json -Depth 10 -Compress }
     }
-    
-    $retryCount = 0
-    $statistics = @{
-        StartTime = Get-Date
-        EndTime = $null
-        RetryCount = 0
-        StatusCode = 0
-        Uri = $Uri
-        Method = $Method
-    }
-    
-    while ($retryCount -le $MaxRetries) {
-        try {
-            $params = @{
-                Method = $Method
-                Uri = $Uri
-                ErrorAction = "Stop"
-            }
-            
-            if ($Body) {
-                $params['Body'] = $Body
-                $params['ContentType'] = $ContentType
-            }
-            
-            $response = Invoke-MgGraphRequest @params
-            
-            $statistics.StatusCode = 200 # Success
-            $statistics.EndTime = Get-Date
-            
-            if ($IncludeStatistics) {
-                return [PSCustomObject]@{
-                    Response = $response
-                    Statistics = $statistics
-                }
-            } else {
-                return $response
-            }
+
+    while ($true) {
+        $attempt++
+
+        # Network and authentication failures still throw here
+        $result = Invoke-OATHGraphRawRequest -Method $Method -Uri $Uri -Body $requestBody -ContentType $ContentType -Headers $Headers
+        $response = $result.Body
+        $responseHeaders = $result.Headers
+
+        $status = [int]$result.StatusCode
+        if ($status -lt 400) {
+            return $response
         }
-        catch {
-            $errorDetails = @{
-                Message = $_.Exception.Message
-                StatusCode = $null
-                ResponseContent = $null
-                RequestId = $null
-                ErrorCode = $null
-                TenantId = $null
+
+        $detail = Get-GraphErrorDetail -Response $response
+
+        if ($retryableStatusCodes -contains $status -and $attempt -le $MaxRetries) {
+            # Prefer the server's Retry-After (seconds); otherwise back off exponentially
+            $delay = $RetryDelaySeconds * [Math]::Pow(2, $attempt - 1)
+            $retryAfter = $null
+            if ($responseHeaders) {
+                $retryAfter = $responseHeaders['Retry-After']
+                if ($retryAfter -is [System.Collections.IEnumerable] -and $retryAfter -isnot [string]) { $retryAfter = @($retryAfter)[0] }
             }
-            
-            $retryCount++
-            $statistics.RetryCount = $retryCount
-            
-            # Try to extract useful information from the error
-            if ($_.Exception.Response) {
-                $response = $_.Exception.Response
-                $errorDetails.StatusCode = [int]$response.StatusCode
-                $statistics.StatusCode = $errorDetails.StatusCode
-                
-                try {
-                    $responseContent = $response.Content.ReadAsStringAsync().Result
-                    $errorDetails.ResponseContent = $responseContent
-                    
-                    $errorJson = $responseContent | ConvertFrom-Json
-                    if ($errorJson.error) {
-                        $errorDetails.ErrorCode = $errorJson.error.code
-                        
-                        if ($errorJson.error.innerError -and $errorJson.error.innerError.requestId) {
-                            $errorDetails.RequestId = $errorJson.error.innerError.requestId
-                        }
-                        
-                        if ($errorJson.error.innerError -and $errorJson.error.innerError.date) {
-                            $errorDetails.Date = $errorJson.error.innerError.date
-                        }
-                    }
-                }
-                catch {
-                    Write-Verbose "Could not parse error response: $_"
-                }
+            $retryAfterSeconds = 0
+            if ($retryAfter -and [int]::TryParse("$retryAfter", [ref]$retryAfterSeconds) -and $retryAfterSeconds -gt 0) {
+                $delay = [Math]::Min($retryAfterSeconds, 120)
             }
-            
-            # Handle transient errors that can be retried
-            $retryableStatusCodes = @(408, 429, 500, 502, 503, 504)
-            $retryableErrorCodes = @('serviceUnavailable', 'quotaLimitExceeded', 'requestTimeout', 'tooManyRequests')
-            
-            $canRetry = $false
-            if ($retryableStatusCodes -contains $errorDetails.StatusCode) {
-                $canRetry = $true
-            } elseif ($retryableErrorCodes -contains $errorDetails.ErrorCode) {
-                $canRetry = $true
-            }
-            
-            if ($canRetry -and $retryCount -le $MaxRetries) {
-                $delay = $RetryDelaySeconds * [Math]::Pow(2, $retryCount - 1) # Exponential backoff
-                Write-Warning "Request failed with $($errorDetails.StatusCode). Retrying in $delay seconds... (Attempt $retryCount of $MaxRetries)"
-                Start-Sleep -Seconds $delay
-                continue
-            }
-            
-            # If we've reached max retries or it's not a retryable error, throw the exception
-            $statistics.EndTime = Get-Date
-            
-            $errorMessage = "Graph API request failed: $($errorDetails.Message)"
-            if ($errorDetails.ErrorCode) {
-                $errorMessage += " (ErrorCode: $($errorDetails.ErrorCode))"
-            }
-            
-            if ($IncludeStatistics) {
-                throw [PSCustomObject]@{
-                    Message = $errorMessage
-                    ErrorDetails = $errorDetails
-                    Statistics = $statistics
-                }
-            } else {
-                throw $errorMessage
-            }
+            Write-Warning "Graph request failed with $status. Retrying in $delay seconds (attempt $attempt of $MaxRetries)."
+            Start-Sleep -Seconds $delay
+            continue
         }
+
+        $errorRecord = New-GraphRequestException -StatusCode $status -ErrorCode $detail.ErrorCode -GraphMessage $detail.GraphMessage `
+            -RequestId $detail.RequestId -Method $Method -Uri $Uri
+        throw $errorRecord
     }
 }
 
@@ -220,64 +293,94 @@ function Invoke-MgGraphPagedRequest {
     return ,$results.ToArray()
 }
 
+function Get-OATHGraphErrorMessage {
+    <#
+    .SYNOPSIS
+        Turns a Graph error from Invoke-MgGraphWithErrorHandling into an actionable message.
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.Management.Automation.ErrorRecord]$ErrorRecord
+    )
+
+    $data = $ErrorRecord.Exception.Data
+    $status = $data['StatusCode']
+    $code = $data['ErrorCode']
+    $message = $data['GraphMessage']
+
+    if (-not $status) {
+        return $ErrorRecord.Exception.Message
+    }
+
+    if ($code -eq 'oathTokenNotUnique') {
+        return "A token with this serial number or secret key already exists. Serial numbers and secret keys must be unique in the tenant."
+    }
+    if ($message -match 'More than 5 values are not supported') {
+        return "The user already has the maximum of 5 OATH methods (hardware tokens and authenticator apps combined). Remove one before assigning another."
+    }
+    if ($message -match 'Cannot delete an assigned hardware OATH token') {
+        return "The token is assigned to a user, and Entra only deletes unassigned tokens. Unassign it first (Set-OATHTokenUser -Unassign), or use Remove-OATHToken -UnassignFirst."
+    }
+    if ($message -match 'Cannot update properties on an assigned') {
+        return "Token properties can only be changed while the token is unassigned."
+    }
+    if ($message -match 'attempting to activate this token') {
+        return "Entra rejected the verification code. It may be wrong or expired, or the token's time interval or hash function may not match the device. The token is now in failedActivation; try again with a new code."
+    }
+    if ($message -and -not $message.EndsWith('.')) { $message = "$message." }
+    if ($status -eq 403) {
+        return "Access denied (403): $message Per-user actions need UserAuthenticationMethod.ReadWrite.All and inventory changes need Policy.ReadWrite.AuthenticationMethod. With delegated sign-in, the account also needs the Authentication Administrator or Authentication Policy Administrator role."
+    }
+    if ($status -eq 401) {
+        return "Not authorised (401): $message Reconnect with Connect-MgGraph."
+    }
+    if ($message) {
+        return "$($message.TrimEnd('.')) (HTTP $status$(if ($code) { ", $code" }))"
+    }
+    return $ErrorRecord.Exception.Message
+}
+
 function Get-MgUserByIdentifier {
+    <#
+    .SYNOPSIS
+        Resolves a user by object ID or user principal name. Throws if the user is not found.
+    #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true, Position = 0, ValueFromPipeline = $true)]
+        [AllowEmptyString()]
         [string]$Identifier,
-        
+
         [Parameter()]
         [string]$ApiVersion = "beta"
     )
-    
+
     process {
+        $value = "$Identifier".Trim()
+        if (-not $value) {
+            throw "User identifier cannot be empty. Use the user's object ID or user principal name."
+        }
+
+        $segment = ConvertTo-UserPathSegment -Identifier $value
+        $endpoint = "https://graph.microsoft.com/$ApiVersion/users/$segment`?`$select=id,userPrincipalName,displayName,userType"
+
         try {
-            # Ensure we're connected to Graph
-            if (-not (Test-MgConnection)) {
-                throw "Microsoft Graph connection required."
-            }
-            
-            # Check if the identifier looks like a GUID (Object ID)
-            if ($Identifier -match '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') {
-                # First try to get user directly by ID
-                try {
-                    $endpoint = "https://graph.microsoft.com/$ApiVersion/users/$Identifier"
-                    $user = Invoke-MgGraphWithErrorHandling -Uri $endpoint
-                    return $user
-                }
-                catch {
-                    Write-Verbose "User not found by ID, will try searching as UPN."
-                }
-            }
-            
-            # Try to find by UPN
-            $encodedIdentifier = [System.Web.HttpUtility]::UrlEncode($Identifier)
-            $endpoint = "https://graph.microsoft.com/$ApiVersion/users?`$filter=userPrincipalName eq '$encodedIdentifier'"
-            $result = Invoke-MgGraphWithErrorHandling -Uri $endpoint
-            
-            if ($result.value.Count -eq 0) {
-                # If still not found, try a more flexible search for display name or email
-                $endpoint = "https://graph.microsoft.com/$ApiVersion/users?`$filter=startswith(displayName,'$encodedIdentifier') or startswith(mail,'$encodedIdentifier')"
-                $result = Invoke-MgGraphWithErrorHandling -Uri $endpoint
-                
-                if ($result.value.Count -eq 0) {
-                    Write-Warning "No users found matching the identifier: $Identifier"
-                    return $null
-                }
-                elseif ($result.value.Count -gt 1) {
-                    Write-Warning "Multiple users found matching the identifier: $Identifier"
-                    $result.value | ForEach-Object {
-                        Write-Host "ID: $($_.id), UPN: $($_.userPrincipalName), Name: $($_.displayName)" -ForegroundColor Yellow
-                    }
-                    return $null
-                }
-            }
-            
-            return $result.value[0]
+            return Invoke-MgGraphWithErrorHandling -Uri $endpoint
         }
         catch {
-            Write-Error "Error searching for user: $_"
-            return $null
+            if ($_.Exception.Data['StatusCode'] -eq 404) {
+                throw "User not found: $value. Use the user's object ID or user principal name."
+            }
+            throw "Error looking up user $value`: $(Get-OATHGraphErrorMessage -ErrorRecord $_)"
         }
     }
+}
+
+function ConvertTo-UserPathSegment {
+    # URL-encodes a user ID or UPN for use as /users/{segment}
+    param([Parameter(Mandatory = $true)][string]$Identifier)
+
+    return [uri]::EscapeDataString($Identifier)
 }

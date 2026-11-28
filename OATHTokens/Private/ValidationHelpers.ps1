@@ -22,7 +22,7 @@ function Test-OATHSerialNumber {
         [int]$MinLength = 1,
         
         [Parameter()]
-        [int]$MaxLength = 64
+        [int]$MaxLength = 32   # Entra rejects serial numbers longer than 32 characters
     )
     
     process {
