@@ -107,6 +107,14 @@ Describe 'OATHTokens live' -Tag 'Live' -Skip:(-not $script:LiveSettingsPresent) 
             ($warn -join ' ') | Should -Match 'must be unique'
         }
 
+        It 'assigns on creation when assignTo holds a UPN' {
+            Reset-TestUsers
+            $token = @{ serialNumber = (New-TestSerial 'ASSIGNUPN'); secretKey = (New-TestSecret).Base32; manufacturer = $script:Mfr; assignTo = @{ id = $script:Settings.User2 } }
+            $added = @(Add-OATHToken -Token $token 6>$null)
+            $added.Count | Should -Be 1
+            (Get-OATHToken -TokenId $added[0].id).AssignedToId | Should -Be $script:U2.id
+        }
+
         It 'rejects a serial number longer than 32 characters' {
             $added = @(Add-OATHToken -SerialNumber ('ZZT-' + ('X' * 30)) -SecretKey (New-TestSecret).Base32 -Manufacturer $script:Mfr -WarningVariable warn -WarningAction SilentlyContinue 6>$null)
             $added.Count | Should -Be 0
@@ -197,6 +205,7 @@ Describe 'OATHTokens live' -Tag 'Live' -Skip:(-not $script:LiveSettingsPresent) 
         }
 
         It 'reports the 5-method limit as a failure, never as success' {
+            Reset-TestUsers
             $tokens = foreach ($i in 1..6) { Add-TestToken -Suffix "CAP$i" }
             foreach ($t in $tokens[0..4]) {
                 Set-OATHTokenUser -TokenId $t.Id -UserId $script:U2.id -Force 6>$null | Should -BeTrue

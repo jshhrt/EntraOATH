@@ -8,7 +8,7 @@ This guide provides a quick introduction to the most common tasks you can perfor
 2. Import the module:
 
 ```powershell
-Import-Module -Path "C:\Path\To\OATHTokens"
+Import-Module "C:\Path\To\OATHTokens"
 ```
 
 ## Connection
@@ -16,8 +16,10 @@ Import-Module -Path "C:\Path\To\OATHTokens"
 Before using the module, you need to connect to Microsoft Graph with the appropriate permissions:
 
 ```powershell
-Connect-MgGraph -Scopes "Policy.ReadWrite.AuthenticationMethod","Directory.Read.All"
+Connect-MgGraph -Scopes "Policy.ReadWrite.AuthenticationMethod","UserAuthenticationMethod.ReadWrite.All","User.Read.All"
 ```
+
+For delegated sign-in, your account also needs the Authentication Policy Administrator role (to manage tokens) and the Authentication Administrator role (to assign and activate them for users). Hardware OATH management is in preview and uses the Graph `beta` endpoint.
 
 ## Common Tasks
 
@@ -37,7 +39,7 @@ Get-OATHToken -AvailableOnly
 
 ```powershell
 Get-OATHToken -SerialNumber "YK12345"
-# Supports wildcards
+# Supports wildcards. Matching is case-sensitive.
 Get-OATHToken -SerialNumber "YK*"
 ```
 
@@ -74,6 +76,8 @@ Set-OATHTokenUser -SerialNumber "YK123456" -UserId "user@example.com"
 
 ### Activate a Token
 
+If the token isn't assigned yet, it is assigned to the user and activated in one step.
+
 ```powershell
 # Using a verification code from the physical token
 Set-OATHTokenActive -TokenId "00000000-0000-0000-0000-000000000000" -UserId "user@example.com" -VerificationCode "123456"
@@ -85,10 +89,20 @@ Set-OATHTokenActive -TokenId "00000000-0000-0000-0000-000000000000" -UserId "use
 Set-OATHTokenActive -TokenId "00000000-0000-0000-0000-000000000000" -UserId "user@example.com" -Secret "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
 ```
 
+### Deactivate a Token
+
+```powershell
+# The token stays assigned to the user
+Disable-OATHToken -TokenId "00000000-0000-0000-0000-000000000000"
+```
+
 ### Remove a Token
 
 ```powershell
 Remove-OATHToken -TokenId "00000000-0000-0000-0000-000000000000"
+
+# An assigned token must be unassigned first; -UnassignFirst does both
+Remove-OATHToken -TokenId "00000000-0000-0000-0000-000000000000" -UnassignFirst
 ```
 
 ### Unassign a Token
@@ -226,6 +240,7 @@ The menu system provides the following options:
 - **Export to CSV**: Export token list to CSV file
 - **Find by Serial Number**: Search tokens by serial number
 - **Find by User ID/UPN**: Find tokens assigned to a specific user
+- **List Failed Activations**: Shows tokens whose last activation attempt failed
 
 ### Add OATH Menu
 - **Add OATH Token**: Add a single token with optional user assignment
@@ -233,9 +248,10 @@ The menu system provides the following options:
 - **Activate OATH Token**: Enter a token ID or serial number and activate with a verification code
 - **Bulk Import OATH Tokens**: Import multiple tokens from a file
 - **Activate with TOTP**: Enter a token ID or serial number and activate using the token's secret key
+- **Deactivate OATH Token**: Deactivate a token; it stays assigned
 
 ### Remove OATH Menu
-- **Remove OATH**: Remove a single token
+- **Remove OATH**: Remove a single token (asks before unassigning an assigned token)
 - **Bulk Remove OATH**: Remove multiple tokens from a file
 - **Unassign OATH token**: Unassign a token from its user
 
@@ -255,7 +271,7 @@ Get-Help Add-OATHToken -Full
 
 ## Troubleshooting Tips
 
-If you encounter issues with token assignment, try running with verbose output:
+Errors explain the cause, for example a missing permission (403), the 5-method limit per user, or a rejected activation code. For more detail, run with verbose output (secrets and codes are never logged):
 
 ```powershell
 Set-OATHTokenUser -TokenId "00000000-0000-0000-0000-000000000000" -UserId "user@example.com" -Verbose

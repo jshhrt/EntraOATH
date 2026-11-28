@@ -17,9 +17,10 @@
     
     Opens the Get OATH menu directly.
 .NOTES
-    Requires Microsoft.Graph.Authentication module and appropriate permissions:
+    Requires Microsoft.Graph.Authentication and these permissions:
     - Policy.ReadWrite.AuthenticationMethod
-    - Directory.Read.All
+    - UserAuthenticationMethod.ReadWrite.All (assigning and activating)
+    - User.Read.All (user lookup)
 #>
 
 # Pause until a key is pressed (module-level so tests can mock it)

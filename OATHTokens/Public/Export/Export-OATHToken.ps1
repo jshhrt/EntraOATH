@@ -26,9 +26,8 @@
     
     Returns token objects with detailed user information as PowerShell objects
 .NOTES
-    Requires Microsoft.Graph.Authentication module and appropriate permissions:
-    - Policy.ReadWrite.AuthenticationMethod
-    - Directory.Read.All
+    Requires Microsoft.Graph.Authentication and these permissions:
+    - Policy.Read.All or Policy.ReadWrite.AuthenticationMethod
 #>
 
 function Export-OATHToken {

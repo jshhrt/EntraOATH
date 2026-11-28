@@ -7,14 +7,16 @@
 .PARAMETER FilePath
     Path to the file containing token data (JSON or CSV)
 .PARAMETER InputObject
-    Token data passed as an object (alternative to FilePath)
+    Token data passed as an object (alternative to FilePath): either an object shaped like the JSON
+    file (with 'inventory' and/or 'assignments'), or an array of token objects
 .PARAMETER Format
     The format of the input data. Options are JSON, CSV
 .PARAMETER SchemaType
     The schema type of the input data. Options are Inventory, UserAssignments, Mixed
 .PARAMETER AssignToUsers
     When specified as $false, skips user assignment even if tokens have assignTo properties.
-    Defaults to $true to process user assignments automatically.
+    Defaults to $true to process user assignments automatically. Tokens that also have
+    activate = true are assigned and activated in one call, using their secret.
 .PARAMETER Force
     Skips confirmation prompts
 .PARAMETER Delimiter
@@ -36,9 +38,10 @@
     
     Imports tokens from a tab-delimited CSV file
 .NOTES
-    Requires Microsoft.Graph.Authentication module and appropriate permissions:
+    Requires Microsoft.Graph.Authentication and these permissions:
     - Policy.ReadWrite.AuthenticationMethod
-    - Directory.Read.All
+    - UserAuthenticationMethod.ReadWrite.All (assigning and activating)
+    - User.Read.All (user lookup)
 #>
 
 function Import-OATHToken {

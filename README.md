@@ -11,14 +11,15 @@ The module manages OATH-TOTP hardware tokens (such as YubiKeys) in Microsoft Ent
 ## Features
 
 - **Token lifecycle**
-  - Add tokens one at a time or in bulk
-  - Assign tokens to users by ID, UPN, or display name
-  - Activate tokens with a verification code
+  - Add tokens one at a time or in bulk (30- or 60-second, SHA1 or SHA256)
+  - Assign tokens to users by object ID or UPN
+  - Activate tokens with a verification code or the token's secret, assigning them in the same step if needed
+  - Deactivate tokens without unassigning them
   - Unassign tokens from users
   - Remove tokens
 
 - **Inventory**
-  - List tokens, filtered by status, serial number, or user
+  - List tokens, filtered by status (including failed activations), serial number, or user
   - Export tokens to CSV or JSON
 
 - **Bulk operations**
@@ -37,15 +38,36 @@ The module manages OATH-TOTP hardware tokens (such as YubiKeys) in Microsoft Ent
 
 ## Prerequisites
 
-- PowerShell 5.1 or newer (PowerShell 7+ recommended)
-- Microsoft Graph PowerShell SDK modules:
-  - Microsoft.Graph.Authentication
-- Appropriate permissions in Microsoft Entra ID
+- PowerShell 7.0 or newer
+- Microsoft Graph PowerShell SDK module Microsoft.Graph.Authentication (2.26.1 or newer)
+- A Microsoft Entra ID tenant in the global cloud. Hardware OATH management through Graph is in preview, is only in the Graph `beta` endpoint, and isn't available in national clouds (US Government, China).
 
-### Required Microsoft Graph Permissions
+### Required permissions
 
-- `Policy.ReadWrite.AuthenticationMethod`
-- `Directory.Read.All`
+| Task | Graph permission | Entra role (delegated sign-in) |
+|---|---|---|
+| List tokens | `Policy.Read.All` or `Policy.ReadWrite.AuthenticationMethod` | Global Reader or Authentication Policy Administrator |
+| Add, update, delete tokens | `Policy.ReadWrite.AuthenticationMethod` | Authentication Policy Administrator |
+| Assign, activate, deactivate, unassign | `UserAuthenticationMethod.ReadWrite.All` or the narrower `UserAuthMethod-HardwareOATH.ReadWrite.All` | Authentication Administrator (Privileged Authentication Administrator if the user is an admin) |
+| Look up users | `User.Read.All` | - |
+
+Connect with:
+
+```powershell
+Connect-MgGraph -Scopes "Policy.ReadWrite.AuthenticationMethod","UserAuthenticationMethod.ReadWrite.All","User.Read.All"
+```
+
+`UserAuthMethod-HardwareOATH.ReadWrite.All` was tested as an application permission and covers every per-user action the module performs. The module warns once per connection if a permission is missing.
+
+### Limits and behaviour to know
+
+- A user can have at most 5 OATH methods (hardware tokens and authenticator apps combined).
+- Serial numbers are at most 32 characters, and serial numbers and secrets must be unique in the tenant. Serial matching is exact and **case-sensitive**: `abc123` and `ABC123` are different tokens.
+- Secrets are Base32 (the module converts hex and text), at most 128 characters, and write-only: Graph never returns them.
+- Entra only deletes unassigned tokens. `Remove-OATHToken` refuses assigned tokens unless you pass `-UnassignFirst`.
+- A wrong activation code leaves the token in the `failedActivation` status; activate again with a new code.
+- Activation codes are accepted within ±1 day of drift for 30-second tokens and ±2 days for 60-second tokens.
+- Inventory reads can lag a few seconds behind changes. A newly activated token can take up to an hour to appear in the user's Security info and work for sign-in.
 
 ## Installation
 
@@ -77,7 +99,7 @@ Copy-Item -Path "PATH_TO_MODULE\OATHTokens" -Destination "$HOME\Documents\PowerS
 
 2. Connect to Microsoft Graph:
    ```powershell
-   Connect-MgGraph -Scopes "Policy.ReadWrite.AuthenticationMethod","Directory.Read.All"
+   Connect-MgGraph -Scopes "Policy.ReadWrite.AuthenticationMethod","UserAuthenticationMethod.ReadWrite.All","User.Read.All"
    ```
 
 3. Start the interactive menu:
@@ -93,8 +115,8 @@ Copy-Item -Path "PATH_TO_MODULE\OATHTokens" -Destination "$HOME\Documents\PowerS
    # Add a token
    Add-OATHToken -SerialNumber "12345678" -SecretKey "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
    
-   # Assign a token to a user
-   Set-OATHTokenUser -TokenId "00000000-0000-0000-0000-000000000000" -UserId "user@example.com"
+   # Assign a token to a user and activate it in one step
+   Set-OATHTokenActive -SerialNumber "12345678" -UserId "user@example.com" -VerificationCode "123456"
    ```
 
 ## Module Structure
@@ -119,7 +141,8 @@ Copy-Item -Path "PATH_TO_MODULE\OATHTokens" -Destination "$HOME\Documents\PowerS
 | `Get-OATHToken` | Retrieves OATH tokens with filtering options |
 | `Remove-OATHToken` | Removes OATH tokens from Entra ID |
 | `Set-OATHTokenUser` | Assigns or unassigns tokens to/from users |
-| `Set-OATHTokenActive` | Activates a token using a verification code |
+| `Set-OATHTokenActive` | Activates a token with a verification code or its secret, assigning it first if needed |
+| `Disable-OATHToken` | Deactivates a token; it stays assigned |
 | `Import-OATHToken` | Imports tokens from JSON or CSV files |
 | `Export-OATHToken` | Exports tokens to various formats |
 | `Show-OATHTokenMenu` | Displays the interactive management menu |
@@ -217,8 +240,11 @@ Copy-Item -Path "PATH_TO_MODULE\OATHTokens" -Destination "$HOME\Documents\PowerS
 # Add a token with a Base32 secret
 Add-OATHToken -SerialNumber "12345678" -SecretKey "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
 
-# Add a token with a hexadecimal secret
+# Add a token with a hexadecimal secret (stored as Base32 HIEFZ7GUMGGGDXBDLQYA26TQYQ)
 Add-OATHToken -SerialNumber "87654321" -SecretKey "3a085cfcd4618c61dc235c300d7a70c4" -SecretFormat Hex
+
+# Add a 60-second SHA256 token
+Add-OATHToken -SerialNumber "TK-0001" -SecretKey "JBSWY3DPEHPK3PXP" -TimeIntervalInSeconds 60 -HashFunction hmacsha256
 
 # Add a token with a text secret
 Add-OATHToken -SerialNumber "11223344" -SecretKey "MySecretPassword123" -SecretFormat Text
@@ -239,11 +265,17 @@ Get-OATHToken -AvailableOnly
 # Get activated tokens
 Get-OATHToken -ActivatedOnly
 
-# Find tokens by serial number (supports wildcards)
+# Find tokens by serial number (case-sensitive; supports wildcards)
 Get-OATHToken -SerialNumber "YK*"
+
+# Find tokens whose activation failed
+Get-OATHToken -Status failedActivation
 
 # Find tokens by user
 Get-OATHToken -UserId "user@example.com"
+
+# Read a user's tokens from their authentication methods (needs only per-user permissions)
+Get-OATHToken -UserId "user@example.com" -Methods
 ```
 
 ### Assigning Tokens
@@ -259,14 +291,34 @@ Set-OATHTokenUser -SerialNumber "12345678" -UserId "user@example.com"
 Set-OATHTokenUser -TokenId "00000000-0000-0000-0000-000000000000" -Unassign
 ```
 
-### Activating Tokens
+### Activating and Deactivating Tokens
+
+If the token isn't assigned yet, `Set-OATHTokenActive` assigns it to the user and activates it in one call. It refuses a token assigned to someone else.
 
 ```powershell
 # Activate with a verification code
 Set-OATHTokenActive -TokenId "00000000-0000-0000-0000-000000000000" -UserId "user@example.com" -VerificationCode "123456"
 
-# Activate with a secret key (auto-generates the TOTP code)
+# Activate by serial number, with a display name shown in the user's Security info
+Set-OATHTokenActive -SerialNumber "12345678" -UserId "user@example.com" -VerificationCode "123456" -DisplayName "Work token"
+
+# Activate with a secret key (generates the code using the token's time interval and hash function)
 Set-OATHTokenActive -TokenId "00000000-0000-0000-0000-000000000000" -UserId "user@example.com" -Secret "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+
+# Deactivate a token; it stays assigned to the user
+Disable-OATHToken -SerialNumber "12345678"
+```
+
+`Set-OATHTokenActive` and `Disable-OATHToken` always return a result object. Check its `Success` property (and `Reason` on failure).
+
+### Removing Tokens
+
+```powershell
+# Remove an unassigned token
+Remove-OATHToken -SerialNumber "12345678"
+
+# Unassign the token from its user first, then remove it
+Remove-OATHToken -SerialNumber "12345678" -UnassignFirst
 ```
 
 ### Bulk Operations
@@ -276,7 +328,10 @@ Set-OATHTokenActive -TokenId "00000000-0000-0000-0000-000000000000" -UserId "use
 Import-OATHToken -FilePath "tokens.json" -Format JSON
 
 # Import tokens and assign to users
-Import-OATHToken -FilePath "tokens_users.json" -Format JSON -SchemaType UserAssignments -AssignToUsers
+Import-OATHToken -FilePath "tokens_users.json" -Format JSON -SchemaType UserAssignments
+
+# Import tokens from objects (an inventory object, or an array of tokens)
+Import-OATHToken -InputObject $tokens
 
 # Export tokens to CSV
 Export-OATHToken -FilePath "tokens.csv"
@@ -314,6 +369,7 @@ Run `Show-OATHTokenMenu` to open the menu.
 - Export to CSV
 - Find by Serial Number
 - Find by User ID/UPN
+- List Failed Activations
 
 ### Add OATH Menu
 - Add OATH Token
@@ -321,9 +377,10 @@ Run `Show-OATHTokenMenu` to open the menu.
 - Activate OATH Token by token ID or serial number
 - Bulk Import OATH Tokens
 - Activate with TOTP by token ID or serial number
+- Deactivate OATH Token
 
 ### Remove OATH Menu
-- Remove OATH
+- Remove OATH (asks before unassigning an assigned token)
 - Bulk Remove OATH
 - Unassign OATH token (by token ID or serial number)
 
@@ -331,71 +388,37 @@ Run `Show-OATHTokenMenu` to open the menu.
 
 ### Automating Token Setup
 
-This script creates a token, assigns it to a user, and generates the current TOTP code:
+This script creates a token and assigns and activates it for a user in one step:
 
 ```powershell
 # Generate a unique serial number
 $serialNumber = New-OATHTokenSerial -Prefix "YK-" -Format Alphanumeric -CheckExisting
 
-# Generate a random secret
-$secret = -join ((48..57) + (65..90) + (97..122) | Get-Random -Count 32 | ForEach-Object {[char]$_})
-$base32Secret = Convert-Base32 -InputString $secret -InputFormat Text
+# Generate a random 160-bit secret and convert it to Base32
+$bytes = [byte[]]::new(20)
+[System.Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
+$base32Secret = Convert-Base32 -InputString (-join ($bytes | ForEach-Object { $_.ToString('x2') })) -InputFormat Hex
 
-# Add the token
+# Add the token, then assign and activate it
 $token = Add-OATHToken -SerialNumber $serialNumber -SecretKey $base32Secret
+$result = Set-OATHTokenActive -TokenId $token.id -UserId "user@example.com" -Secret $base32Secret
 
-# Assign to a user
-Set-OATHTokenUser -TokenId $token.id -UserId "user@example.com"
-
-# Generate a TOTP code
-$totpCode = Get-TOTP -Secret $base32Secret
-
-Write-Host "Token serial: $serialNumber"
-Write-Host "Token secret: $base32Secret"
-Write-Host "Current TOTP: $totpCode"
+if (-not $result.Success) { Write-Warning $result.Reason }
 ```
 
-### User Onboarding
-
-This function issues a token as part of onboarding a new user:
-
-```powershell
-function New-UserOnboarding {
-    param($UserPrincipalName, $DisplayName)
-    
-    # Create the user in Entra ID (using separate commands)
-    # ...
-    
-    # Get the user's ID
-    $user = Get-MgUser -Filter "userPrincipalName eq '$UserPrincipalName'"
-    
-    # Generate a token
-    $serialNumber = New-OATHTokenSerial -CheckExisting
-    $secretKey = Convert-Base32 -InputString ([Guid]::NewGuid().ToString()) -InputFormat Text
-    
-    # Add and assign the token
-    $token = Add-OATHToken -SerialNumber $serialNumber -SecretKey $secretKey
-    Set-OATHTokenUser -TokenId $token.id -UserId $user.id
-    
-    # Return the token details for record-keeping
-    return @{
-        UserPrincipalName = $UserPrincipalName
-        TokenId = $token.id
-        SerialNumber = $serialNumber
-        SecretKey = $secretKey
-    }
-}
-```
+Keep the secret somewhere safe if you need it later (for example to program the token); Graph never returns it.
 
 ## Troubleshooting
 
 ### Common Issues
 
-- **Not connected to Microsoft Graph**: run `Connect-MgGraph -Scopes "Policy.ReadWrite.AuthenticationMethod","Directory.Read.All"`
-- **Token not found**: check the token ID or serial number with `Get-OATHToken`
-- **User not found**: check the user ID or UPN with `Get-MgUser`
-- **Token activation failed**: check the verification code is correct and hasn't expired
-- **Assignment succeeds but the token still shows as available**: check the user ID, and run the command again with `-Verbose` to see each step
+- **Not connected to Microsoft Graph**: run `Connect-MgGraph -Scopes "Policy.ReadWrite.AuthenticationMethod","UserAuthenticationMethod.ReadWrite.All","User.Read.All"`
+- **Access denied (403)**: the account or app is missing a permission or role from the table in [Required permissions](#required-permissions)
+- **Token not found**: check the token ID or serial number with `Get-OATHToken`. Serial numbers are case-sensitive.
+- **User not found**: use the user's object ID or user principal name; display names aren't accepted
+- **The user already has the maximum of 5 OATH methods**: remove one of the user's tokens or authenticator apps first
+- **Entra rejected the verification code**: the code was wrong or expired, or the token's time interval or hash function doesn't match the device. The token is now `failedActivation`; try again with a new code.
+- **Cannot delete an assigned token**: unassign it first, or use `Remove-OATHToken -UnassignFirst`
 
 To check your Graph connection and permissions:
 
@@ -404,7 +427,7 @@ Get-MgContext
 (Get-MgContext).Scopes
 ```
 
-Add `-Verbose` to any command for more detail:
+Add `-Verbose` to any command for more detail. Secrets and verification codes are never written to the verbose stream.
 
 ```powershell
 Set-OATHTokenUser -TokenId $id -UserId $user -Verbose
@@ -420,10 +443,21 @@ The module is published to the PowerShell Gallery by a GitHub Actions workflow, 
 
 To publish a new version:
 
-1. Update the version and release notes in `psgallery.json` and set `publishThisVersion` to `true`.
-2. Push to `main`. The workflow only runs when files under `OATHTokens/` or `psgallery.json` change.
-3. The workflow lints the module with PSScriptAnalyzer, imports it, and publishes it. If the manifest version doesn't match `psgallery.json`, it updates the manifest for that run only. The change isn't committed, so keep `OATHTokens.psd1` in sync yourself.
-4. Set `publishThisVersion` back to `false` afterwards. The workflow doesn't commit this change either.
+1. Update the version and release notes in `psgallery.json` and `OATHTokens.psd1`, and keep `publishThisVersion` set to `true`.
+2. Push to `main`. The workflow runs when files under `OATHTokens/`, `Tests/Unit/` or `psgallery.json` change.
+3. The workflow lints the module with PSScriptAnalyzer, imports it, runs the unit tests, and publishes it. If that version is already on the PowerShell Gallery, it skips publishing instead of failing, so bump the version for every release.
+
+### Tests
+
+```powershell
+# Offline unit tests (run in CI)
+Invoke-Pester ./Tests/Unit
+
+# Live tests against a dev tenant: see Tests/Live/LiveTestSettings.example.psd1 and Connect-OATHTestTenant.ps1
+Invoke-Pester ./Tests/Live -Tag Live
+```
+
+The live tests create and delete tokens with the manufacturer `OATHTest`, and assign them to the test users you configure. Don't point them at a production tenant.
 
 See `.github/workflows/README.md` for details.
 

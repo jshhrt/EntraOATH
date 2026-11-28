@@ -2,6 +2,8 @@
 
 This document provides a comprehensive reference for all implemented commands in the OATHTokens module, including their parameters and usage examples.
 
+Serial numbers are matched exactly and **case-sensitively** everywhere. Users are identified by object ID or user principal name (UPN). See the README for the permissions and roles each command needs.
+
 ## Table of Contents
 
 - [Core Commands](#core-commands)
@@ -10,6 +12,7 @@ This document provides a comprehensive reference for all implemented commands in
   - [Remove-OATHToken](#remove-oathtoken)
   - [Set-OATHTokenUser](#set-oathtokenuser)
   - [Set-OATHTokenActive](#set-oathtokenactive)
+  - [Disable-OATHToken](#disable-oathtoken)
 - [Import/Export Commands](#importexport-commands)
   - [Import-OATHToken](#import-oathtoken)
   - [Export-OATHToken](#export-oathtoken)
@@ -23,29 +26,43 @@ This document provides a comprehensive reference for all implemented commands in
 
 ### Add-OATHToken
 
-Adds OATH tokens to Microsoft Entra ID.
+Adds OATH tokens to Microsoft Entra ID. Several tokens are created with Graph's bulk create call in batches of 20; each token's success or failure is reported individually.
 
 #### Syntax
 
 ```powershell
-Add-OATHToken 
-  -SerialNumber <String> 
-  -SecretKey <String> 
-  [-SecretFormat <String>] 
-  [-Manufacturer <String>] 
-  [-Model <String>] 
+Add-OATHToken
+  -SerialNumber <String>
+  -SecretKey <String>
+  [-SecretFormat <String>]
+  [-Manufacturer <String>]
+  [-Model <String>]
+  [-DisplayName <String>]
+  [-TimeIntervalInSeconds <Int32>]
+  [-HashFunction <String>]
+  [-UserId <String>]
   [<CommonParameters>]
+
+Add-OATHToken -Tokens <Object[]> [<CommonParameters>]
+Add-OATHToken -Token <Object> [<CommonParameters>]
 ```
 
 #### Parameters
 
 | Parameter | Type | Description | Required | Default |
 |-----------|------|-------------|----------|---------|
-| SerialNumber | String | The unique serial number of the token | Yes | |
+| SerialNumber | String | The unique serial number of the token (at most 32 characters) | Yes | |
 | SecretKey | String | The secret key for the token | Yes | |
 | SecretFormat | String | Format of the secret key (Base32, Hex, Text) | No | Base32 |
-| Manufacturer | String | Manufacturer of the token | No | "Generic" |
-| Model | String | Model of the token | No | "OATH-TOTP" |
+| Manufacturer | String | Manufacturer of the token | No | "Yubico" |
+| Model | String | Model of the token | No | "YubiKey" |
+| DisplayName | String | Friendly name | No | "<Manufacturer> <Model> (<SerialNumber>)" |
+| TimeIntervalInSeconds | Int32 | Code refresh interval: 30 or 60 | No | 30 |
+| HashFunction | String | hmacsha1 or hmacsha256 | No | hmacsha1 |
+| UserId | String | Object ID or UPN of a user to assign the token to on creation | No | |
+| Tokens / Token | Object | Hashtables or objects (for example from Import-Csv) with serialNumber, secretKey and the optional properties above, plus optional secretFormat and assignTo = @{ id = '<user ID>' }. Pipeline input is accepted. | Yes (in that parameter set) | |
+
+Returns the created tokens as returned by Graph. Duplicate serial numbers (case-sensitive) are skipped with a warning.
 
 #### Examples
 
@@ -53,30 +70,31 @@ Add-OATHToken
 # Add a token with a Base32 secret
 Add-OATHToken -SerialNumber "12345678" -SecretKey "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
 
-# Add a token with a hexadecimal secret
+# Add a token with a hexadecimal secret (stored as Base32 HIEFZ7GUMGGGDXBDLQYA26TQYQ)
 Add-OATHToken -SerialNumber "87654321" -SecretKey "3a085cfcd4618c61dc235c300d7a70c4" -SecretFormat Hex
 
 # Add a token with a text secret
 Add-OATHToken -SerialNumber "11223344" -SecretKey "MySecretPassword123" -SecretFormat Text
 
-# Add a token with manufacturer and model details
-Add-OATHToken -SerialNumber "YK-12345" -SecretKey "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567" -Manufacturer "Yubico" -Model "YubiKey 5 NFC"
+# Add a 60-second SHA256 token with manufacturer and model details
+Add-OATHToken -SerialNumber "YK-12345" -SecretKey "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567" -Manufacturer "Yubico" -Model "YubiKey 5 NFC" -TimeIntervalInSeconds 60 -HashFunction hmacsha256
+
+# Add tokens from a CSV file with serialNumber and secretKey columns
+Import-Csv tokens.csv | Add-OATHToken
 ```
 
 ### Get-OATHToken
 
-Retrieves OATH tokens from Microsoft Entra ID with various filtering options.
+Retrieves OATH tokens from Microsoft Entra ID with various filtering options. Exact serial numbers, statuses, users and trailing-`*` prefixes are filtered by Graph; other wildcard patterns are matched locally.
 
 #### Syntax
 
 ```powershell
-Get-OATHToken 
-  [-TokenId <String>] 
-  [-SerialNumber <String>] 
-  [-UserId <String>] 
-  [-AvailableOnly] 
-  [-ActivatedOnly] 
-  [<CommonParameters>]
+Get-OATHToken [-IncludeAll] [<CommonParameters>]
+Get-OATHToken -TokenId <String> [<CommonParameters>]
+Get-OATHToken -SerialNumber <String> [<CommonParameters>]
+Get-OATHToken -UserId <String> [-Methods] [<CommonParameters>]
+Get-OATHToken [-Status <String>] [-AvailableOnly] [-AssignedOnly] [-ActivatedOnly] [-FailedActivationOnly] [<CommonParameters>]
 ```
 
 #### Parameters
@@ -84,10 +102,14 @@ Get-OATHToken
 | Parameter | Type | Description | Required | Default |
 |-----------|------|-------------|----------|---------|
 | TokenId | String | ID of a specific token to retrieve | No | |
-| SerialNumber | String | Filter tokens by serial number (supports wildcards) | No | |
-| UserId | String | Filter tokens by assigned user (ID, UPN, or display name) | No | |
+| SerialNumber | String | Filter by serial number (case-sensitive; supports * ? [] wildcards) | No | |
+| UserId | String | Filter by assigned user (object ID or UPN) | No | |
+| Methods | Switch | With -UserId, read the user's hardware OATH methods instead of the inventory | No | False |
+| Status | String | available, assigned, activated or failedActivation | No | |
 | AvailableOnly | Switch | Return only unassigned tokens | No | False |
+| AssignedOnly | Switch | Return only assigned, not yet activated tokens | No | False |
 | ActivatedOnly | Switch | Return only activated tokens | No | False |
+| FailedActivationOnly | Switch | Return only tokens whose last activation failed | No | False |
 
 #### Examples
 
@@ -107,28 +129,28 @@ Get-OATHToken -UserId "user@example.com"
 # Get all unassigned tokens
 Get-OATHToken -AvailableOnly
 
-# Get all activated tokens
-Get-OATHToken -ActivatedOnly
+# Get tokens whose activation failed (for example a mistyped code)
+Get-OATHToken -Status failedActivation
 ```
 
 ### Remove-OATHToken
 
-Removes OATH tokens from Microsoft Entra ID.
+Removes OATH tokens from Microsoft Entra ID. Entra only deletes unassigned tokens, so an assigned token is refused unless `-UnassignFirst` is given.
 
 #### Syntax
 
 ```powershell
-Remove-OATHToken 
-  -TokenId <String> 
-  [-Force] 
-  [<CommonParameters>]
+Remove-OATHToken -TokenId <String> [-UnassignFirst] [-Force] [<CommonParameters>]
+Remove-OATHToken -SerialNumber <String> [-UnassignFirst] [-Force] [<CommonParameters>]
 ```
 
 #### Parameters
 
 | Parameter | Type | Description | Required | Default |
 |-----------|------|-------------|----------|---------|
-| TokenId | String | ID of the token to remove | Yes | |
+| TokenId | String | ID of the token to remove (pipeline input from Get-OATHToken) | Yes (or SerialNumber) | |
+| SerialNumber | String | Serial number of the token to remove | Yes (or TokenId) | |
+| UnassignFirst | Switch | Unassign the token from its user, then remove it | No | False |
 | Force | Switch | Skip confirmation prompt | No | False |
 
 #### Examples
@@ -137,37 +159,37 @@ Remove-OATHToken
 # Remove a token with confirmation
 Remove-OATHToken -TokenId "00000000-0000-0000-0000-000000000000"
 
-# Remove a token without confirmation
-Remove-OATHToken -TokenId "00000000-0000-0000-0000-000000000000" -Force
-# Remove multiple tokens
-Get-OATHToken -SerialNumber "TEST*" | ForEach-Object { Remove-OATHToken -TokenId $_.id -Force }
+# Unassign a token from its user and remove it, without confirmation
+Remove-OATHToken -SerialNumber "12345678" -UnassignFirst -Force
+
+# Remove all unassigned test tokens
+Get-OATHToken -SerialNumber "TEST*" | Remove-OATHToken -Force
 ```
 
 ### Set-OATHTokenUser
 
-Assigns or unassigns an OATH token to/from a user.
+Assigns or unassigns an OATH token to/from a user. Assigning doesn't activate the token. Returns `$true` or `$false`.
 
 #### Syntax
 
 ```powershell
-Set-OATHTokenUser 
-  -TokenId <String> 
-  -UserId <String> 
-  [<CommonParameters>]
-
-Set-OATHTokenUser 
-  -TokenId <String> 
-  [-Unassign] 
-  [<CommonParameters>]
+Set-OATHTokenUser -TokenId <String> -UserId <String> [-Force] [<CommonParameters>]
+Set-OATHTokenUser -SerialNumber <String> -UserId <String> [-Force] [<CommonParameters>]
+Set-OATHTokenUser -TokenId <String> -Unassign [-Force] [<CommonParameters>]
+Set-OATHTokenUser -SerialNumber <String> -Unassign [-Force] [<CommonParameters>]
 ```
 
 #### Parameters
 
 | Parameter | Type | Description | Required | Default |
 |-----------|------|-------------|----------|---------|
-| TokenId | String | ID of the token to assign/unassign | Yes | |
-| UserId | String | ID, UPN, or display name of the user | Yes (for assignment) | |
+| TokenId | String | ID of the token to assign/unassign | Yes (or SerialNumber) | |
+| SerialNumber | String | Serial number of the token | Yes (or TokenId) | |
+| UserId | String | Object ID or UPN of the user | Yes (for assignment) | |
 | Unassign | Switch | Unassign the token from its current user | No | False |
+| Force | Switch | Skip confirmation prompt | No | False |
+
+A token that is already assigned to a different user is refused. A user can have at most 5 OATH methods; assigning a sixth fails with a clear message.
 
 #### Examples
 
@@ -175,53 +197,38 @@ Set-OATHTokenUser
 # Assign a token to a user by UPN
 Set-OATHTokenUser -TokenId "00000000-0000-0000-0000-000000000000" -UserId "user@example.com"
 
-# Assign a token to a user by ID
-Set-OATHTokenUser -TokenId "00000000-0000-0000-0000-000000000000" -UserId "1a2b3c4d-5e6f-7g8h-9i0j-1k2l3m4n5o6p"
-
-# Assign a token to a user by display name
-Set-OATHTokenUser -TokenId "00000000-0000-0000-0000-000000000000" -UserId "John Doe"
+# Assign a token to a user by object ID, using the token's serial number
+Set-OATHTokenUser -SerialNumber "12345678" -UserId "11111111-2222-3333-4444-555555555555"
 
 # Unassign a token from its current user
 Set-OATHTokenUser -TokenId "00000000-0000-0000-0000-000000000000" -Unassign
 
-# Bulk Unassign tokens using SerialNumber
-Get-OATHToken -SerialNumber "AUTO*" | ForEach-Object { Set-OATHTokenUser -TokenId $_.id -Unassign -Force }
-
-# Bulk Unassign tokens by UPN
-Get-OATHToken -UserId "user@contoso.com" | ForEach-Object { Set-OATHTokenUser -TokenId $_.id -Unassign -Force }
+# Unassign all of a user's tokens
+Get-OATHToken -UserId "user@contoso.com" | ForEach-Object { Set-OATHTokenUser -TokenId $_.Id -Unassign -Force }
 ```
 
 ### Set-OATHTokenActive
 
-Activates an OATH token using a verification code.
+Activates an OATH token using a verification code, or the token's secret. If the token is unassigned it is assigned to the user and activated in one call; a token assigned to another user is refused.
+
+Always returns a result object with `Success`, `Reason` (on failure), `AlreadyActivated`, `Assigned` (true when it was assigned in the same call), `TokenId`, `SerialNumber`, `UserId`, `UserName` and `Status`.
 
 #### Syntax
 
 ```powershell
-Set-OATHTokenActive 
-  -TokenId <String> 
-  -UserId <String> 
-  -VerificationCode <String> 
+Set-OATHTokenActive
+  (-TokenId <String> | -SerialNumber <String>)
+  -UserId <String>
+  -VerificationCode <String>
+  [-DisplayName <String>]
   [<CommonParameters>]
 
-Set-OATHTokenActive 
-  -TokenId <String> 
-  -UserId <String> 
-  -Secret <String> 
-  [-SecretFormat <String>] 
-  [<CommonParameters>]
-
-Set-OATHTokenActive 
-  -SerialNumber <String> 
-  -UserId <String> 
-  -VerificationCode <String> 
-  [<CommonParameters>]
-
-Set-OATHTokenActive 
-  -SerialNumber <String> 
-  -UserId <String> 
-  -Secret <String> 
-  [-SecretFormat <String>] 
+Set-OATHTokenActive
+  (-TokenId <String> | -SerialNumber <String>)
+  -UserId <String>
+  -Secret <String>
+  [-SecretFormat <String>]
+  [-DisplayName <String>]
   [<CommonParameters>]
 ```
 
@@ -229,12 +236,15 @@ Set-OATHTokenActive
 
 | Parameter | Type | Description | Required | Default |
 |-----------|------|-------------|----------|---------|
-| TokenId | String | ID of the token to activate | Yes (or SerialNumber) | |
-| SerialNumber | String | Serial number of the token to activate. If several tokens share it, the one assigned to UserId is used | Yes (or TokenId) | |
-| UserId | String | ID, UPN, or display name of the user | Yes | |
-| VerificationCode | String | Current verification code from the token | Yes (or Secret) | |
-| Secret | String | Secret key to auto-generate the verification code | Yes (or VerificationCode) | |
+| TokenId | String | ID of the token to activate (pipeline input by property name) | Yes (or SerialNumber) | |
+| SerialNumber | String | Serial number of the token; must match exactly one token, including case | Yes (or TokenId) | |
+| UserId | String | Object ID or UPN of the user | Yes | |
+| VerificationCode | String | Current 6-digit code from the token | Yes (or Secret) | |
+| Secret | String | Secret key; the code is generated with the token's time interval (30/60s) and hash function (SHA1/SHA256) | Yes (or VerificationCode) | |
 | SecretFormat | String | Format of the secret key (Base32, Hex, Text) | No | Base32 |
+| DisplayName | String | Name shown in the user's Security info. Applied only when the token is assigned and activated in one call | No | |
+
+A rejected code leaves the token in the `failedActivation` status; run the command again with a new code. To deactivate an activated token, use `Disable-OATHToken`.
 
 #### Examples
 
@@ -242,43 +252,78 @@ Set-OATHTokenActive
 # Activate a token with a manual verification code
 Set-OATHTokenActive -TokenId "00000000-0000-0000-0000-000000000000" -UserId "user@example.com" -VerificationCode "123456"
 
-# Activate a token using its secret key (auto-generates the code)
+# Activate a token using its secret key (generates the code)
 Set-OATHTokenActive -TokenId "00000000-0000-0000-0000-000000000000" -UserId "user@example.com" -Secret "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
 
 # Activate a token using a hexadecimal secret
 Set-OATHTokenActive -TokenId "00000000-0000-0000-0000-000000000000" -UserId "user@example.com" -Secret "3a085cfcd4618c61dc235c300d7a70c4" -SecretFormat Hex
 
-# Activate a token by serial number instead of token ID
-Set-OATHTokenActive -SerialNumber "12345678" -UserId "user@example.com" -VerificationCode "123456"
+# Assign and activate an unassigned token by serial number, in one call
+Set-OATHTokenActive -SerialNumber "12345678" -UserId "user@example.com" -VerificationCode "123456" -DisplayName "Work token"
 ```
 
-## Import/Export Commands
+### Disable-OATHToken
 
-### Import-OATHToken
-
-Imports OATH tokens from a file.
+Deactivates an activated token. The token stays assigned to the user (status `assigned`) and can be activated again with `Set-OATHTokenActive`. Returns a result object like `Set-OATHTokenActive`.
 
 #### Syntax
 
 ```powershell
-Import-OATHToken 
-  -FilePath <String> 
-  [-Format <String>] 
-  [-SchemaType <String>] 
-  [-AssignToUsers] 
-  [-Delimiter <Char>] 
-  [<CommonParameters>]
+Disable-OATHToken -TokenId <String> [-UserId <String>] [-Force] [<CommonParameters>]
+Disable-OATHToken -SerialNumber <String> [-UserId <String>] [-Force] [<CommonParameters>]
 ```
 
 #### Parameters
 
 | Parameter | Type | Description | Required | Default |
 |-----------|------|-------------|----------|---------|
-| FilePath | String | Path to the import file | Yes | |
-| Format | String | Format of the file (JSON, CSV) | No | JSON |
-| SchemaType | String | Schema type for import (Inventory, UserAssignments) | No | Inventory |
-| AssignToUsers | Switch | Assign tokens to users during import | No | False |
-| Delimiter | Char | Delimiter for CSV files | No | , |
+| TokenId | String | ID of the token (pipeline input by property name) | Yes (or SerialNumber) | |
+| SerialNumber | String | Serial number of the token | Yes (or TokenId) | |
+| UserId | String | Optional check that the token is assigned to this user | No | |
+| Force | Switch | Skip confirmation prompt | No | False |
+
+#### Examples
+
+```powershell
+# Deactivate a token by serial number
+Disable-OATHToken -SerialNumber "12345678"
+
+# Deactivate all of a user's activated tokens
+Get-OATHToken -UserId "user@example.com" | Where-Object Status -eq 'activated' | Disable-OATHToken -Force
+```
+
+## Import/Export Commands
+
+### Import-OATHToken
+
+Imports OATH tokens from a JSON or CSV file, or from objects. Tokens are added in bulk; tokens with `assignTo` are assigned to their user, and tokens that also have `activate = true` are assigned and activated in one call using their secret.
+
+#### Syntax
+
+```powershell
+Import-OATHToken
+  -FilePath <String>
+  [-Format <String>]
+  [-SchemaType <String>]
+  [-AssignToUsers <Boolean>]
+  [-Delimiter <String>]
+  [-Force]
+  [<CommonParameters>]
+
+Import-OATHToken -InputObject <Object> [-SchemaType <String>] [-AssignToUsers <Boolean>] [-Force] [<CommonParameters>]
+```
+
+#### Parameters
+
+| Parameter | Type | Description | Required | Default |
+|-----------|------|-------------|----------|---------|
+| FilePath | String | Path to the import file | Yes (or InputObject) | |
+| InputObject | Object | An object shaped like the JSON file (inventory/assignments), or an array of tokens | Yes (or FilePath) | |
+| Format | String | Format of the file (JSON, CSV) | No | From the file extension |
+| SchemaType | String | Schema type for import (Inventory, UserAssignments, Mixed) | No | Mixed |
+| AssignToUsers | Boolean | Assign tokens to users during import; pass $false to skip | No | $true |
+| Delimiter | String | Delimiter for CSV files | No | , |
+| Force | Switch | Skip confirmation prompts | No | False |
 
 #### Examples
 
@@ -292,8 +337,11 @@ Import-OATHToken -FilePath "tokens.csv" -Format CSV
 # Import tokens and assignments from a JSON file
 Import-OATHToken -FilePath "tokens_users.json" -SchemaType UserAssignments
 
-# Import tokens and automatically assign to users
-Import-OATHToken -FilePath "tokens_users.json" -SchemaType UserAssignments -AssignToUsers
+# Import tokens but skip the user assignments in the file
+Import-OATHToken -FilePath "tokens_users.json" -AssignToUsers $false
+
+# Import tokens from objects
+Import-OATHToken -InputObject @(@{ serialNumber = "TK-1"; secretKey = "JBSWY3DPEHPK3PXP"; assignTo = @{ id = "user@example.com" }; activate = $true })
 
 # Import from a CSV with a tab delimiter
 Import-OATHToken -FilePath "tokens.csv" -Format CSV -Delimiter "`t"
@@ -464,7 +512,7 @@ Convert-Base32
 # Convert a text string to Base32
 Convert-Base32 -InputString "MySecretPassword123" -InputFormat Text
 
-# Convert a hexadecimal string to Base32
+# Convert a hexadecimal string to Base32 (returns HIEFZ7GUMGGGDXBDLQYA26TQYQ======)
 Convert-Base32 -InputString "3a085cfcd4618c61dc235c300d7a70c4"
 
 # Convert an already Base32-encoded string
@@ -517,22 +565,15 @@ Show-OATHTokenMenu
 # Generate a unique serial number
 $serialNumber = New-OATHTokenSerial -Prefix "YK-" -Format Alphanumeric -CheckExisting
 
-# Generate a random secret
-$secret = -join ((48..57) + (65..90) + (97..122) | Get-Random -Count 32 | ForEach-Object {[char]$_})
-$base32Secret = ConvertTo-Base32 -InputString $secret -IsTextSecret
+# Generate a random 160-bit secret as Base32
+$bytes = [byte[]]::new(20)
+[System.Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
+$base32Secret = Convert-Base32 -InputString (-join ($bytes | ForEach-Object { $_.ToString('x2') })) -InputFormat Hex
 
-# Add the token
+# Add the token, then assign and activate it in one call
 $token = Add-OATHToken -SerialNumber $serialNumber -SecretKey $base32Secret
-
-# Assign to a user
-Set-OATHTokenUser -TokenId $token.id -UserId "user@example.com"
-
-# Generate a TOTP code
-$totpCode = Get-TOTP -Secret $base32Secret
-
-Write-Host "Token serial: $serialNumber"
-Write-Host "Token secret: $base32Secret"
-Write-Host "Current TOTP: $totpCode"
+$result = Set-OATHTokenActive -TokenId $token.id -UserId "user@example.com" -Secret $base32Secret
+if (-not $result.Success) { Write-Warning $result.Reason }
 ```
 
 ### Bulk Token Processing

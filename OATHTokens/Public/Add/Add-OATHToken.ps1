@@ -11,7 +11,7 @@
     An array of token objects (hashtables or objects, for example from Import-Csv). Each needs at
     least serialNumber and secretKey. Optional: manufacturer, model, displayName,
     timeIntervalInSeconds (30 or 60), hashFunction (hmacsha1 or hmacsha256), secretFormat
-    (base32, hex, text) and assignTo = @{ id = '<user object ID>' }.
+    (base32, hex, text) and assignTo = @{ id = '<user object ID or UPN>' }.
 .PARAMETER Token
     A single token object, with the same properties as -Tokens.
 .PARAMETER SerialNumber
@@ -120,6 +120,7 @@ function Add-OATHToken {
         $failedCount = 0
         $results = [System.Collections.Generic.List[object]]::new()
 
+        $userIdCache = @{}
         $simpleAssigneeId = $null
         $simpleUserError = $null
         if ($PSCmdlet.ParameterSetName -eq 'Simple' -and -not [string]::IsNullOrWhiteSpace($UserId)) {
@@ -181,9 +182,16 @@ function Add-OATHToken {
             }
 
             $assignTo = Get-OATHItemValue $Item 'assignTo'
-            $assigneeId = Get-OATHItemValue $assignTo 'id'
-            if ($assigneeId -and "$assigneeId" -ne 'null') {
-                $request['assignTo'] = @{ id = "$assigneeId" }
+            $assigneeId = "$(Get-OATHItemValue $assignTo 'id')".Trim()
+            if ($assigneeId -and $assigneeId -ne 'null') {
+                # Graph needs the user's object ID; resolve a UPN once per run
+                if (-not (Test-OATHTokenId -TokenId $assigneeId -WarningAction SilentlyContinue)) {
+                    if (-not $userIdCache.ContainsKey($assigneeId)) {
+                        $userIdCache[$assigneeId] = (Get-MgUserByIdentifier -Identifier $assigneeId -ApiVersion $ApiVersion).id
+                    }
+                    $assigneeId = $userIdCache[$assigneeId]
+                }
+                $request['assignTo'] = @{ id = $assigneeId }
             }
 
             return $request
