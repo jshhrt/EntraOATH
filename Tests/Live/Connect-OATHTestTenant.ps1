@@ -9,10 +9,12 @@
       Full      - Policy.ReadWrite.AuthenticationMethod, UserAuthenticationMethod.ReadWrite.All, User.Read.All
       Inventory - Policy.ReadWrite.AuthenticationMethod, User.Read.All (per-user calls should get 403)
       Narrow    - Policy.ReadWrite.AuthenticationMethod, UserAuthMethod-HardwareOATH.ReadWrite.All, User.Read.All
+      Delegated - your own signed-in account (run Connect-MgGraph -ContextScope CurrentUser once first);
+                  the account needs the Authentication Policy Administrator and Authentication Administrator roles
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Full', 'Inventory', 'Narrow')]
+    [ValidateSet('Full', 'Inventory', 'Narrow', 'Delegated')]
     [string]$AppProfile = 'Full'
 )
 
@@ -28,6 +30,12 @@ function Get-KeychainValue([string]$Service, [string]$Account) {
         throw "Keychain entry not found: service '$Service', account '$Account'."
     }
     return $value
+}
+
+if ($AppProfile -eq 'Delegated') {
+    Connect-MgGraph -TenantId $settings.TenantId -ContextScope CurrentUser -NoWelcome -ErrorAction Stop `
+        -Scopes 'Policy.ReadWrite.AuthenticationMethod', 'UserAuthenticationMethod.ReadWrite.All', 'User.Read.All'
+    return $settings
 }
 
 $service = "OATHTokens-Test-$AppProfile"

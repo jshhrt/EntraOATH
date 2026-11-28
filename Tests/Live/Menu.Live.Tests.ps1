@@ -10,7 +10,7 @@ BeforeDiscovery {
 Describe 'Show-OATHTokenMenu (live)' -Tag 'Live', 'Menu' -Skip:(-not $script:LiveSettingsPresent) {
     BeforeAll {
         Import-Module (Join-Path $PSScriptRoot '../../OATHTokens/OATHTokens.psd1') -Force
-        $script:Settings = & (Join-Path $PSScriptRoot 'Connect-OATHTestTenant.ps1') -AppProfile Full
+        $script:Settings = & (Join-Path $PSScriptRoot 'Connect-OATHTestTenant.ps1') -AppProfile $(if ($env:OATH_TEST_PROFILE) { $env:OATH_TEST_PROFILE } else { 'Full' })
         & (Join-Path $PSScriptRoot 'Clear-OATHTestData.ps1') | Out-Null
         $script:Run = -join ((65..90) | Get-Random -Count 6 | ForEach-Object { [char]$_ })
 

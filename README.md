@@ -453,8 +453,15 @@ To publish a new version:
 # Offline unit tests (run in CI)
 Invoke-Pester ./Tests/Unit
 
-# Live tests against a dev tenant: see Tests/Live/LiveTestSettings.example.psd1 and Connect-OATHTestTenant.ps1
+# Live tests against a dev tenant (macOS: app secrets are kept in the keychain)
+./Tests/Live/New-OATHTestEnvironment.ps1 -TenantId <tenant-id> -UserDomain <verified-domain>
 Invoke-Pester ./Tests/Live -Tag Live
+
+# Run the core and menu tests as your own signed-in account instead of the test app
+$env:OATH_TEST_PROFILE = 'Delegated'; Invoke-Pester ./Tests/Live/OATHTokens.Live.Tests.ps1, ./Tests/Live/Menu.Live.Tests.ps1
+
+# Remove the test apps and keychain entries (add -IncludeUsers to delete the test users too)
+./Tests/Live/Remove-OATHTestEnvironment.ps1
 ```
 
 The live tests create and delete tokens with the manufacturer `OATHTest`, and assign them to the test users you configure. Don't point them at a production tenant.
