@@ -387,6 +387,24 @@ Describe 'OATHTokens live' -Tag 'Live' -Skip:(-not $script:LiveSettingsPresent) 
             (Get-OATHToken -SerialNumber (New-TestSerial 'IMP3')).Status | Should -Be 'available'
         }
 
+        It 'imports hashtables, as in the commands.md example' {
+            $s1 = New-TestSecret
+            $tokens = @(
+                @{ serialNumber = (New-TestSerial 'HT1'); secretKey = $s1.Base32; manufacturer = $script:Mfr; assignTo = @{ id = $script:Settings.User1 }; activate = $true }
+                @{ serialNumber = (New-TestSerial 'HT2'); secretKey = (New-TestSecret).Hex; secretFormat = 'hex'; manufacturer = $script:Mfr }
+            )
+            $added = @(Import-OATHToken -InputObject $tokens -Force 6>$null)
+            $added | Should -Not -Contain $false
+            $added.Count | Should -Be 2
+            $ht1 = Get-OATHToken -SerialNumber (New-TestSerial 'HT1')
+            $ht1.Status | Should -Be 'activated'
+            $ht1.AssignedToId | Should -Be $script:U1.id
+            (Get-OATHToken -SerialNumber (New-TestSerial 'HT2')).Status | Should -Be 'available'
+
+            $wrapped = @(Import-OATHToken -InputObject @{ inventory = @(@{ serialNumber = (New-TestSerial 'HT3'); secretKey = (New-TestSecret).Base32; manufacturer = $script:Mfr }) } -Force 6>$null)
+            $wrapped.Count | Should -Be 1
+        }
+
         It 'imports a CSV file' {
             $path = Join-Path $TestDrive 'tokens.csv'
             @(

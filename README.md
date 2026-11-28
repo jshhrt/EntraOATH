@@ -321,7 +321,7 @@ Set-OATHTokenActive -TokenId "00000000-0000-0000-0000-000000000000" -UserId "use
 Disable-OATHToken -SerialNumber "12345678"
 ```
 
-`Set-OATHTokenActive` and `Disable-OATHToken` always return a result object. Check its `Success` property (and `Reason` on failure).
+`Set-OATHTokenActive` and `Disable-OATHToken` return a result object. Check its `Success` property (and `Reason` on failure). With `-ErrorAction Stop`, a failure is thrown as an error instead, so wrap the call in `try`/`catch` to read the reason.
 
 ### Removing Tokens
 

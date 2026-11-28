@@ -37,8 +37,10 @@
     - UserAuthenticationMethod.ReadWrite.All (assign/unassign)
     - User.Read.All (user lookup)
     Delegated sign-in also needs the Authentication Administrator role (Privileged Authentication
-    Administrator when the target user is an admin). A user can have at most 5 OATH methods, and
-    guest users are not supported.
+    Administrator when the target user is an admin). A user can have at most 5 OATH methods.
+
+    Returns $true on success. On failure it writes one error and returns $false; with
+    -ErrorAction Stop the error is thrown instead.
 #>
 
 function Set-OATHTokenUser {
@@ -104,8 +106,7 @@ function Set-OATHTokenUser {
                     Invoke-MgGraphWithErrorHandling -Method DELETE -Uri $uri | Out-Null
                 }
                 catch {
-                    Write-Error "Failed to unassign token $displayName$serialDisplay`: $(Get-OATHGraphErrorMessage -ErrorRecord $_)"
-                    return $false
+                    throw "Failed to unassign token $displayName$serialDisplay`: $(Get-OATHGraphErrorMessage -ErrorRecord $_)"
                 }
 
                 Write-Host "Successfully unassigned token $displayName$serialDisplay from user $assignedToName" -ForegroundColor Green
@@ -121,8 +122,7 @@ function Set-OATHTokenUser {
                     return $true
                 }
                 $assignedToName = if ($token.AssignedToName) { $token.AssignedToName } else { "Unknown User" }
-                Write-Error "Token $displayName$serialDisplay is already assigned to user $assignedToName ($($token.AssignedToId)). Unassign it first."
-                return $false
+                throw "Token $displayName$serialDisplay is already assigned to user $assignedToName ($($token.AssignedToId)). Unassign it first."
             }
 
             if (-not ($Force -or $PSCmdlet.ShouldProcess("Token $displayName$serialDisplay", "Assign to user $userName"))) {
@@ -135,8 +135,7 @@ function Set-OATHTokenUser {
                 $response = Invoke-MgGraphWithErrorHandling -Method POST -Uri (Get-OATHUserMethodsUri -UserId $user.id -ApiVersion $ApiVersion) -Body $body
             }
             catch {
-                Write-Error "Failed to assign token $displayName$serialDisplay to user $userName`: $(Get-OATHGraphErrorMessage -ErrorRecord $_)"
-                return $false
+                throw "Failed to assign token $displayName$serialDisplay to user $userName`: $(Get-OATHGraphErrorMessage -ErrorRecord $_)"
             }
 
             $newStatus = $response.device.status
@@ -144,7 +143,9 @@ function Set-OATHTokenUser {
             return $true
         }
         catch {
-            Write-Error "Error in Set-OATHTokenUser: $_"
+            # Every failure ends up here, so the error is written exactly once. With -ErrorAction Stop
+            # this throws instead, and nothing is returned.
+            Write-Error -Message "$_"
             return $false
         }
     }

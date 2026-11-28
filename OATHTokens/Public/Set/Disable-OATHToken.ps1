@@ -33,7 +33,9 @@
     Delegated sign-in also needs the Authentication Administrator role (Privileged Authentication
     Administrator when the target user is an admin).
 
-    Returns a result object; check its Success property.
+    Returns a result object; check its Success property (and Reason on failure). A failure also
+    writes one error. With -ErrorAction Stop that error is thrown instead, so no result object is
+    returned; catch it to read the reason.
 #>
 
 function Disable-OATHToken {

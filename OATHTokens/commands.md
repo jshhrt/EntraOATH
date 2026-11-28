@@ -168,7 +168,7 @@ Get-OATHToken -SerialNumber "TEST*" | Remove-OATHToken -Force
 
 ### Set-OATHTokenUser
 
-Assigns or unassigns an OATH token to/from a user. Assigning doesn't activate the token. Returns `$true` or `$false`.
+Assigns or unassigns an OATH token to/from a user. Assigning doesn't activate the token. Returns `$true`, or writes one error and returns `$false` (with `-ErrorAction Stop`, the error is thrown).
 
 #### Syntax
 
@@ -211,7 +211,7 @@ Get-OATHToken -UserId "user@contoso.com" | ForEach-Object { Set-OATHTokenUser -T
 
 Activates an OATH token using a verification code, or the token's secret. If the token is unassigned it is assigned to the user and activated in one call; a token assigned to another user is refused.
 
-Always returns a result object with `Success`, `Reason` (on failure), `AlreadyActivated`, `Assigned` (true when it was assigned in the same call), `TokenId`, `SerialNumber`, `UserId`, `UserName` and `Status`.
+Returns a result object with `Success`, `Reason` (on failure), `AlreadyActivated`, `Assigned` (true when it was assigned in the same call), `TokenId`, `SerialNumber`, `UserId`, `UserName` and `Status`. With `-ErrorAction Stop`, a failure is thrown instead of returned.
 
 #### Syntax
 
@@ -264,7 +264,7 @@ Set-OATHTokenActive -SerialNumber "12345678" -UserId "user@example.com" -Verific
 
 ### Disable-OATHToken
 
-Deactivates an activated token. The token stays assigned to the user (status `assigned`) and can be activated again with `Set-OATHTokenActive`. Returns a result object like `Set-OATHTokenActive`.
+Deactivates an activated token. The token stays assigned to the user (status `assigned`) and can be activated again with `Set-OATHTokenActive`. Returns a result object like `Set-OATHTokenActive` (with `-ErrorAction Stop`, a failure is thrown instead).
 
 #### Syntax
 

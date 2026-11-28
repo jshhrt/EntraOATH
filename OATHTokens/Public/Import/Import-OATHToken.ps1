@@ -86,236 +86,138 @@ function Import-OATHToken {
             }
         }
         
-        # Function to convert CSV or PSObject to token objects
+        # Returns the first non-empty value among the given property names. Works for hashtables and
+        # objects (PSObject.Properties doesn't see hashtable keys); names are case-insensitive.
+        function Get-ItemField {
+            param($Item, [string[]]$Names)
+            foreach ($name in $Names) {
+                $value = Get-OATHItemValue $Item $name
+                if ($null -ne $value -and "$value" -ne '') { return $value }
+            }
+            return $null
+        }
+
+        # Converts CSV rows, hashtables or objects into token hashtables for Add-OATHToken
         function ConvertTo-TokenObjects {
             param(
                 [Parameter(Mandatory = $true)]
                 [object[]]$InputData,
-                
+
                 [Parameter()]
                 [bool]$ProcessUserAssignments = $true
             )
-            
+
             $tokens = [System.Collections.Generic.List[object]]::new()
-            $counter = 1
-            
+            $counter = 0
+
             foreach ($item in $InputData) {
-                # Basic token properties
-                $token = @{}
-                
-                # Try to detect if this is using export format
-                $isExportFormat = $false
-                if ($item.PSObject.Properties.Name -contains 'Id' -and 
-                    $item.PSObject.Properties.Name -contains 'Status' -and
-                    $item.PSObject.Properties.Name -contains 'LastUsed') {
-                    $isExportFormat = $true
-                }
-                
-                # Map properties from input
-                if ($item.PSObject.Properties.Name -contains 'serialNumber' -or 
-                    $item.PSObject.Properties.Name -contains 'SerialNumber') {
-                    $token['serialNumber'] = if ($item.serialNumber) { $item.serialNumber } else { $item.SerialNumber }
-                }
-                elseif ($isExportFormat) {
-                    $token['serialNumber'] = $item.SerialNumber
-                }
-                else {
+                $counter++
+                if ($null -eq $item) { continue }
+
+                # Rows from Export-OATHToken have Id, Status and LastUsed but no secret
+                $isExportFormat = $null -ne (Get-OATHItemValue $item 'Id') -and
+                                  $null -ne (Get-OATHItemValue $item 'Status') -and
+                                  $null -ne (Get-OATHItemValue $item 'LastUsed')
+
+                $serial = Get-ItemField $item 'serialNumber'
+                if (-not $serial) {
                     Write-Error "Item #$counter is missing required 'serialNumber' property"
                     continue
                 }
-                
-                if ($item.PSObject.Properties.Name -contains 'secretKey' -or 
-                    $item.PSObject.Properties.Name -contains 'SecretKey') {
-                    $token['secretKey'] = if ($item.secretKey) { $item.secretKey } else { $item.SecretKey }
-                }
-                # For export format, we need a secret key to be supplied (not in the export)
-                elseif (-not $isExportFormat) {
-                    Write-Error "Item #$counter is missing required 'secretKey' property"
+                $secret = Get-ItemField $item 'secretKey'
+                if (-not $secret) {
+                    $hint = if ($isExportFormat) { " Exports don't contain secrets; add a secretKey column." } else { '' }
+                    Write-Error "Item #$counter ($serial) is missing required 'secretKey' property.$hint"
                     continue
                 }
-                
-                # Optional properties
-                if ($item.PSObject.Properties.Name -contains 'manufacturer' -or 
-                    $item.PSObject.Properties.Name -contains 'Manufacturer') {
-                    $token['manufacturer'] = if ($item.manufacturer) { $item.manufacturer } else { $item.Manufacturer }
+
+                $token = @{
+                    serialNumber          = "$serial"
+                    secretKey             = "$secret"
+                    manufacturer          = $(if ($v = Get-ItemField $item 'manufacturer') { "$v" } else { 'Yubico' })
+                    model                 = $(if ($v = Get-ItemField $item 'model') { "$v" } else { 'YubiKey' })
+                    timeIntervalInSeconds = $(if ($v = Get-ItemField $item 'timeIntervalInSeconds', 'TimeInterval') { $v } else { 30 })
+                    hashFunction          = $(if ($v = Get-ItemField $item 'hashFunction') { "$v" } else { 'hmacsha1' })
                 }
-                else {
-                    $token['manufacturer'] = 'Yubico'
-                }
-                
-                if ($item.PSObject.Properties.Name -contains 'model' -or 
-                    $item.PSObject.Properties.Name -contains 'Model') {
-                    $token['model'] = if ($item.model) { $item.model } else { $item.Model }
-                }
-                else {
-                    $token['model'] = 'YubiKey'
-                }
-                
-                if ($item.PSObject.Properties.Name -contains 'displayName' -or 
-                    $item.PSObject.Properties.Name -contains 'DisplayName') {
-                    $token['displayName'] = if ($item.displayName) { $item.displayName } else { $item.DisplayName }
-                }
-                
-                if ($item.PSObject.Properties.Name -contains 'timeIntervalInSeconds' -or 
-                    $item.PSObject.Properties.Name -contains 'TimeInterval') {
-                    $token['timeIntervalInSeconds'] = if ($item.timeIntervalInSeconds) { [int]$item.timeIntervalInSeconds } else { [int]$item.TimeInterval }
-                }
-                else {
-                    $token['timeIntervalInSeconds'] = 30
-                }
-                
-                if ($item.PSObject.Properties.Name -contains 'hashFunction' -or 
-                    $item.PSObject.Properties.Name -contains 'HashFunction') {
-                    $token['hashFunction'] = if ($item.hashFunction) { $item.hashFunction } else { $item.HashFunction }
-                }
-                else {
-                    $token['hashFunction'] = 'hmacsha1'
-                }
-                
-                # Secret format
-                if ($item.PSObject.Properties.Name -contains 'secretFormat' -or 
-                    $item.PSObject.Properties.Name -contains 'SecretFormat') {
-                    $token['secretFormat'] = if ($item.secretFormat) { $item.secretFormat } else { $item.SecretFormat }
-                }
-                
+                if ($v = Get-ItemField $item 'displayName') { $token['displayName'] = "$v" }
+                if ($v = Get-ItemField $item 'secretFormat') { $token['secretFormat'] = "$v" }
+
                 # Activate after assigning (needs the secret, which Graph never returns)
                 $activateValue = Get-OATHItemValue $item 'activate'
                 if ($activateValue -and "$activateValue" -notin 'false', '0', 'no') {
                     $token['activate'] = $true
                 }
 
-                # User assignment
                 if ($ProcessUserAssignments) {
                     $userId = $null
-                    
-                    if ($item.PSObject.Properties.Name -contains 'assignTo') {
-                        if ($item.assignTo -and $item.assignTo.id) {
-                            $userId = $item.assignTo.id
-                        }
-                        else {
-                            Write-Warning "Token $($token.serialNumber): assignTo property has invalid format"
+                    $assignTo = Get-OATHItemValue $item 'assignTo'
+                    if ($null -ne $assignTo) {
+                        $userId = Get-OATHItemValue $assignTo 'id'
+                        if (-not $userId) {
+                            Write-Warning "Token $serial`: assignTo must be an object with an 'id' (user object ID or UPN)"
                         }
                     }
-                    elseif ($item.PSObject.Properties.Name -contains 'AssignTo') {
-                        if ($item.AssignTo -and $item.AssignTo.id) {
-                            $userId = $item.AssignTo.id
-                        }
-                        else {
-                            Write-Warning "Token $($token.serialNumber): AssignTo property has invalid format"
-                        }
+                    elseif ($v = Get-ItemField $item 'userId') {
+                        $userId = $v
                     }
-                    elseif ($item.PSObject.Properties.Name -contains 'userId' -or 
-                           $item.PSObject.Properties.Name -contains 'UserId') {
-                        $userId = if ($item.userId) { $item.userId } else { $item.UserId }
+                    elseif ($isExportFormat -and ($v = Get-ItemField $item 'AssignedToUpn')) {
+                        $userId = $v
                     }
-                    # Handle export format
-                    elseif ($isExportFormat -and 
-                           $item.PSObject.Properties.Name -contains 'AssignedToUpn' -and 
-                           -not [string]::IsNullOrWhiteSpace($item.AssignedToUpn)) {
-                        $userId = $item.AssignedToUpn
-                    }
-                    
-                    # If userId is not empty, try to resolve it
-                    if (-not [string]::IsNullOrWhiteSpace($userId)) {
-                        # Check if it's not already a GUID
-                        if (-not ($userId -match '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')) {
+
+                    $userId = "$userId".Trim()
+                    if ($userId) {
+                        if (-not (Test-OATHTokenId -TokenId $userId -WarningAction SilentlyContinue)) {
                             try {
-                                # Resolve UPN to user ID
                                 $resolvedUser = Get-MgUserByIdentifier -Identifier $userId
-                                if ($resolvedUser) {
-                                    Write-Verbose "Resolved user identifier '$userId' to ID: $($resolvedUser.id)"
-                                    $userId = $resolvedUser.id
-                                }
-                                else {
-                                    Write-Warning "Token $($token.serialNumber): Could not resolve user: $userId"
-                                    $userId = $null
-                                }
+                                Write-Verbose "Resolved user identifier '$userId' to ID: $($resolvedUser.id)"
+                                $userId = $resolvedUser.id
                             }
                             catch {
-                                Write-Warning "Error resolving user $userId`: $_"
+                                Write-Warning "Token $serial`: $_"
                                 $userId = $null
                             }
                         }
-                        
-                        # Add the resolved user ID to the token
-                        if (-not [string]::IsNullOrWhiteSpace($userId)) {
+                        if ($userId) {
                             $token['assignTo'] = @{ id = $userId }
                         }
                     }
                 }
-                
+
                 $tokens.Add($token)
-                $counter++
             }
-            
+
             return $tokens
         }
-        
-        # Function to validate JSON schema
+
+        # Validates the shape of JSON (or InputObject) data: an 'inventory' and/or 'assignments' list
         function Test-JsonSchema {
             param(
                 [Parameter(Mandatory = $true)]
                 [object]$JsonData,
-                
+
                 [Parameter(Mandatory = $true)]
                 [ValidateSet('Inventory', 'UserAssignments', 'Mixed')]
                 [string]$SchemaType
             )
-            
-            try {
-                switch ($SchemaType) {
-                    'Inventory' {
-                        # Check for inventory array
-                        if (-not ($JsonData.PSObject.Properties.Name -contains 'inventory')) {
-                            Write-Error "JSON does not contain an 'inventory' array property."
-                            return $false
-                        }
-                        
-                        if ($JsonData.inventory -isnot [array]) {
-                            Write-Error "The 'inventory' property is not an array."
-                            return $false
-                        }
-                        
-                        return $true
+
+            $hasInventory = $null -ne (Get-OATHItemValue $JsonData 'inventory')
+            $hasAssignments = $null -ne (Get-OATHItemValue $JsonData 'assignments')
+
+            switch ($SchemaType) {
+                'Inventory' {
+                    if (-not $hasInventory) {
+                        Write-Error "The data does not contain an 'inventory' list."
+                        return $false
                     }
-                    'UserAssignments' {
-                        # Check for either inventory with assignTo or assignments array
-                        $hasInventory = $JsonData.PSObject.Properties.Name -contains 'inventory' -and 
-                                      $JsonData.inventory -is [array]
-                        
-                        $hasAssignments = $JsonData.PSObject.Properties.Name -contains 'assignments' -and 
-                                        $JsonData.assignments -is [array]
-                        
-                        if (-not ($hasInventory -or $hasAssignments)) {
-                            Write-Error "JSON must contain either an 'inventory' array with 'assignTo' properties or an 'assignments' array."
-                            return $false
-                        }
-                        
-                        return $true
-                    }
-                    'Mixed' {
-                        # Most flexible schema - allow any valid combination
-                        if ($JsonData.PSObject.Properties.Name -contains 'inventory' -and $JsonData.inventory -is [array]) {
-                            return $true
-                        }
-                        elseif ($JsonData.PSObject.Properties.Name -contains 'assignments' -and $JsonData.assignments -is [array]) {
-                            return $true
-                        }
-                        else {
-                            Write-Error "JSON must contain either an 'inventory' array (which may include 'assignTo' properties) or an 'assignments' array."
-                            return $false
-                        }
-                    }
-                    default {
-                        Write-Error "Unsupported schema type: $SchemaType"
+                }
+                default {
+                    if (-not ($hasInventory -or $hasAssignments)) {
+                        Write-Error "The data must contain an 'inventory' list (which may include 'assignTo' properties) or an 'assignments' list."
                         return $false
                     }
                 }
             }
-            catch {
-                Write-Error "Error validating JSON schema: $_"
-                return $false
-            }
+            return $true
         }
 
         function Import-TokenInventory {
@@ -458,7 +360,7 @@ function Import-OATHToken {
                     $inputData = Get-Content -Path $FilePath -Raw | ConvertFrom-Json
                 }
             }
-            elseif ($InputObject.PSObject.Properties.Name -contains 'inventory' -or $InputObject.PSObject.Properties.Name -contains 'assignments') {
+            elseif ($null -ne (Get-OATHItemValue $InputObject 'inventory') -or $null -ne (Get-OATHItemValue $InputObject 'assignments')) {
                 # Same shape as a JSON file
                 $inputData = $InputObject
             }
@@ -474,7 +376,9 @@ function Import-OATHToken {
 
                 $processInventory = $true
                 $processAssignments = $AssignToUsers
-                if ($SchemaType -eq 'UserAssignments' -and $inputData.PSObject.Properties.Name -contains 'assignments') {
+                $inventoryItems = Get-OATHItemValue $inputData 'inventory'
+                $assignmentItems = Get-OATHItemValue $inputData 'assignments'
+                if ($SchemaType -eq 'UserAssignments' -and $null -ne $assignmentItems) {
                     # Assignments for existing tokens take priority for this schema
                     $processInventory = $false
                     $processAssignments = $true
@@ -483,11 +387,11 @@ function Import-OATHToken {
                     $processAssignments = $false
                 }
 
-                if ($processInventory -and $inputData.PSObject.Properties.Name -contains 'inventory') {
-                    $tokens = ConvertTo-TokenObjects -InputData @($inputData.inventory) -ProcessUserAssignments $AssignToUsers
+                if ($processInventory -and $null -ne $inventoryItems) {
+                    $tokens = ConvertTo-TokenObjects -InputData @($inventoryItems) -ProcessUserAssignments $AssignToUsers
                 }
-                if ($processAssignments -and $inputData.PSObject.Properties.Name -contains 'assignments') {
-                    $assignments = @($inputData.assignments)
+                if ($processAssignments -and $null -ne $assignmentItems) {
+                    $assignments = @($assignmentItems)
                 }
             }
 
