@@ -71,6 +71,9 @@
             # A URL to the main website for this project
             ProjectUri = 'https://github.com/uniQuk/EntraOATH'
 
+            # Prerelease label (for example 'beta1'); remove it for a stable release. Must match psgallery.json.
+            Prerelease = 'beta1'
+
             # ReleaseNotes of this module
             ReleaseNotes = 'Breaking: user lookup accepts only object ID or UPN; Remove-OATHToken refuses assigned tokens unless -UnassignFirst. New Disable-OATHToken; Set-OATHTokenActive assigns and activates in one call and supports 60-second and SHA256 tokens; exact, case-sensitive serial matching with server-side filtering; bulk token creation; failedActivation status. Fixes: failed assignments reported as success, wrong Base32 conversion of hex/text secrets, secrets in verbose output, documented permissions.'
         }

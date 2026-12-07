@@ -14,7 +14,9 @@ A PowerShell module for managing hardware OATH tokens in Microsoft Entra ID (for
 > - **Secrets:** hex and text secrets are now always converted to Base32. Earlier versions stored some of these secrets unconverted, which is the wrong secret. Tokens added that way won't accept codes from the physical token. Re-add them with 0.7.0.
 > - **Permissions:** assigning and activating tokens needs `UserAuthenticationMethod.ReadWrite.All` (or `UserAuthMethod-HardwareOATH.ReadWrite.All`) and `User.Read.All`. See [Required permissions](#required-permissions).
 >
-> To stay on the previous version: `Install-Module OATHTokens -RequiredVersion 0.6.1`
+> 0.7.0 is in preview as `0.7.0-beta1`. `Install-Module OATHTokens` keeps installing 0.6.2 until 0.7.0 is final. To try the preview: `Install-Module OATHTokens -AllowPrerelease`
+>
+> To stay on the previous version: `Install-Module OATHTokens -RequiredVersion 0.6.2`
 
 ## Overview
 
@@ -87,6 +89,12 @@ Connect-MgGraph -Scopes "Policy.ReadWrite.AuthenticationMethod","UserAuthenticat
 
 ```powershell
 Install-Module -Name OATHTokens -Scope CurrentUser
+```
+
+To install the 0.7.0 preview (`0.7.0-beta1`) instead of the current stable version:
+
+```powershell
+Install-Module -Name OATHTokens -Scope CurrentUser -AllowPrerelease
 ```
 
 ### Option 2: Manual Installation

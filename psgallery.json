@@ -2,6 +2,7 @@
     "module": "OATHTokens",
     "publishSettings": {
         "version": "0.7.0",
+        "prerelease": "beta1",
         "publishThisVersion": true,
         "releaseNotes": "Breaking: user lookup accepts only object ID or UPN; Remove-OATHToken refuses assigned tokens unless -UnassignFirst. New Disable-OATHToken; Set-OATHTokenActive assigns and activates in one call and supports 60-second and SHA256 tokens; exact, case-sensitive serial matching with server-side filtering; bulk token creation; failedActivation status. Fixes: failed assignments reported as success, wrong Base32 conversion of hex/text secrets, secrets in verbose output, documented permissions."
     }
