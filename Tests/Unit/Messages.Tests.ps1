@@ -7,7 +7,10 @@ Describe 'Import-OATHToken messages' {
         Mock Test-MgConnection -ModuleName OATHTokens { $true }
         Mock Get-MgUserByIdentifier -ModuleName OATHTokens { @{ id = '11111111-1111-1111-1111-111111111111' } }
         Mock Add-OATHToken -ModuleName OATHTokens { @($Tokens | ForEach-Object { @{ id = '55555555-5555-5555-5555-555555555555'; serialNumber = $_.serialNumber; status = 'available' } }) }
-        Mock Set-OATHTokenUser -ModuleName OATHTokens { Write-Error 'The user already has the maximum of 5 OATH methods.'; $false }
+        # The mock body doesn't see the caller's -ErrorAction, so make the error non-terminating
+        # explicitly; otherwise a global $ErrorActionPreference = 'Stop' (as in GitHub Actions)
+        # turns it into an exception.
+        Mock Set-OATHTokenUser -ModuleName OATHTokens { Write-Error 'The user already has the maximum of 5 OATH methods.' -ErrorAction Continue; $false }
     }
 
     It 'counts a single token as one token in the confirmation' {
