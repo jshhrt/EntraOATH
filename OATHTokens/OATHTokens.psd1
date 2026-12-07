@@ -3,7 +3,7 @@
     RootModule = 'OATHTokens.psm1'
 
     # Version number of this module.
-    ModuleVersion = '0.6.1'
+    ModuleVersion = '0.6.2'
 
     # ID used to uniquely identify this module
     GUID = '21b43a58-8d4f-4d60-9745-f993fb61efc4'
@@ -71,7 +71,7 @@
             ProjectUri = 'https://github.com/uniQuk/EntraOATH'
 
             # ReleaseNotes of this module
-            ReleaseNotes = 'Menu assign and unassign options accept a serial number as well as a token ID (thanks adriandeller, #4). Token lookups now follow Graph pagination so large tenants return all tokens. Fix filters that match nothing returning an empty token object (thanks GGeneralServices, #3).'
+            ReleaseNotes = 'Set-OATHTokenActive and menu activate options accept a serial number as well as a token ID (thanks adriandeller, #5). Menu reports failed activations correctly and no longer exits on errors such as user not found.'
         }
     }
 }

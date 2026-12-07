@@ -1,8 +1,8 @@
 {
     "module": "OATHTokens",
     "publishSettings": {
-        "version": "0.6.1",
+        "version": "0.6.2",
         "publishThisVersion": true,
-        "releaseNotes": "Menu accepts serial number for assign/unassign. Token lookups follow Graph pagination. Fix empty-filter results."
+        "releaseNotes": "Set-OATHTokenActive and menu activate options accept a serial number as well as a token ID (thanks adriandeller, #5). Menu reports failed activations correctly and no longer exits on errors such as user not found."
     }
 }
